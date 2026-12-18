@@ -8,8 +8,14 @@
  */
 import type { CanonicalBlock, InlineSpan } from './blocks.ts';
 import { spanText } from './blocks.ts';
-import { buildSegment, restyleListRequests, restyleRequests, restyleTableRequests } from './builder.ts';
-import { BLOCK_GAP_PT, BODY, CALLOUTS, TABLE_STYLE, calloutTitleFor, rgb, textStyleOf } from './styles.ts';
+import {
+  buildSegment,
+  restyleListRequests,
+  restyleRequests,
+  restyleTableRequests,
+  tableCellTextRequests,
+} from './builder.ts';
+import { BLOCK_GAP_PT, CALLOUTS, TABLE_STYLE, calloutTitleFor, rgb } from './styles.ts';
 import { resolveImageSource, stageImage, type LocalImageStager, type StagedImage } from './images.ts';
 import {
   buildMetaRequests,
@@ -24,7 +30,7 @@ import type { DocsClient, GDocDocument, GDocRequest, GDocStructuralElement } fro
 import { hasPendingSuggestions } from './gdoc.ts';
 import { serializeBlocks } from './serialize.ts';
 import { markdownToBlocks, splitFrontmatter, stripCommentsSection } from './markdown.ts';
-import { MONO_FONT, docToBlocks } from './reader.ts';
+import { docToBlocks } from './reader.ts';
 import { planRegions } from './regions.ts';
 import {
   PAGELESS_TABLE_WIDTH_PT,
@@ -429,38 +435,10 @@ async function applyBlocksAt(
         },
       });
       // Lesson 4 / SI-2: explicit body look on cell text (not a bare
-      // reset — that clears to the named-style default, not Roboto).
-      // Header cells (row 0) get the reference chrome: bold, #333333.
-      cellRequests.push({
-        updateTextStyle: {
-          range: { startIndex: cell.index, endIndex: cell.index + text.length },
-          textStyle: {
-            ...textStyleOf(BODY),
-            foregroundColor: rgb(cell.row === 0 ? TABLE_STYLE.header.textColorHex : '000000'),
-            bold: cell.row === 0,
-          },
-          fields: 'bold,italic,strikethrough,link,weightedFontFamily,fontSize,foregroundColor',
-        },
-      });
-      let offset = cell.index;
-      for (const span of cell.spans) {
-        const fields: string[] = [];
-        const style: Record<string, unknown> = {};
-        if (span.bold) (style.bold = true), fields.push('bold');
-        if (span.italic) (style.italic = true), fields.push('italic');
-        if (span.code)
-          (style.weightedFontFamily = { fontFamily: MONO_FONT }), fields.push('weightedFontFamily');
-        if (fields.length > 0 && span.text.length > 0) {
-          cellRequests.push({
-            updateTextStyle: {
-              range: { startIndex: offset, endIndex: offset + span.text.length },
-              textStyle: style,
-              fields: fields.join(','),
-            },
-          });
-        }
-        offset += span.text.length;
-      }
+      // reset — that clears to the named-style default, not Roboto),
+      // then inline styles, links included. Shared with the restyle
+      // path so the two can't disagree about what a cell looks like.
+      cellRequests.push(...tableCellTextRequests(cell.spans, cell.index, cell.row));
     }
     // Table chrome (reference.docx "Table" style, issue #17). Cell-style
     // requests address cells by table position, not text index — safe

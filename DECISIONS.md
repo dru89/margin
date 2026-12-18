@@ -1986,3 +1986,29 @@ before it when that block ends exactly at the insertion point and is
 not a table or callout. Covered live by `blanks.live.test.ts`; the
 fake client does not model `insertTable`.
 
+## 79. One implementation of a table cell's text styles
+
+A push dropped every link in the table cells it wrote — on create,
+and in every row a region rebuild touched — and the next push put
+them back as style-only restyles. RT-1 ("identical re-push sends
+nothing") only held on the third push.
+
+The cause was two copies of the same rule. The in-place restyle
+styled cells through `spanStyleRequests`, which knows links and
+strikethrough. The fill in `applyBlocksAt` (create and rebuild) had
+its own loop that knew bold, italic and code, and its base reset
+cleared `link` explicitly. Nothing failed loudly: the diff saw the
+cell text match and the styles not, and quietly restyled.
+
+Both paths now call `tableCellTextRequests`. A side effect is that
+inline code in a freshly written cell gets the full code look (Roboto
+Mono, 11pt, green), which a restyled cell already had. Before, only
+the font changed on create, so the two paths also disagreed there.
+
+Tests: `tablefill.test.ts` runs offline against a fake doc that
+already holds the table being inserted, and asserts the fill batch
+carries both links (external URL and `#anchor`) on the right ranges.
+`tablelinks.live.test.ts` covers create plus a one-row rebuild with a
+re-push after each, which must send zero requests. Both fail on the
+old fill; the live one reproduces the report's "re-push after create
+sends 15 requests".
