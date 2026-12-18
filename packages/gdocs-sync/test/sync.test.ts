@@ -97,20 +97,17 @@ describe('USCOPE — orchestrator against the fake Docs service', () => {
     expect(client.batches).toHaveLength(0);
   });
 
-  it('USCOPE-1: editing one paragraph emits exactly one scoped delete plus its rebuild', async () => {
+  it('USCOPE-1: editing one paragraph sends only the changed words (§85)', async () => {
+    // Was: one scoped delete of the paragraph plus its rebuild, which
+    // orphaned every comment on it. Now the edit is spliced in place.
     const client = new FakeDocsClient(threeParagraphDoc());
     await updateFromMarkdown(client, 'fake-doc', 'first.\n\nsecond, CHANGED.\n\nthird.\n');
-    const deletes = client.batches.flat().filter((r) => 'deleteContentRange' in r) as {
-      deleteContentRange: { range: { startIndex: number; endIndex: number } };
-    }[];
-    expect(deletes).toHaveLength(1);
-    expect(deletes[0]!.deleteContentRange.range).toEqual({ startIndex: 8, endIndex: 16 });
-    const inserts = client.batches.flat().filter((r) => 'insertText' in r) as {
-      insertText: { location: { index: number }; text: string };
-    }[];
+    const flat = client.batches.flat() as any[];
+    expect(flat.filter((r) => r.deleteContentRange)).toHaveLength(0);
+    const inserts = flat.filter((r) => r.insertText);
     expect(inserts).toHaveLength(1);
-    expect(inserts[0]!.insertText.location.index).toBe(8);
-    expect(inserts[0]!.insertText.text).toBe('second, CHANGED.\n');
+    // 'second.' starts at 8; ', CHANGED' goes in after 'second' (offset 6).
+    expect(inserts[0].insertText).toEqual({ location: { index: 14 }, text: ', CHANGED' });
   });
 
   it('USCOPE-3: two separated edits leave the paragraph between them untouched', async () => {
@@ -127,19 +124,18 @@ describe('USCOPE — orchestrator against the fake Docs service', () => {
       const ins = r.insertText?.location?.index;
       if (ins !== undefined) expect(ins > 8 && ins < 16).toBe(false);
     }
-    // Regions processed in reverse: the third-paragraph delete lands
-    // before the first-paragraph delete in emission order.
-    const deletes = client.batches.flat().filter((r) => 'deleteContentRange' in r) as any[];
-    expect(deletes).toHaveLength(2);
-    expect(deletes[0]!.deleteContentRange.range.startIndex).toBe(16);
-    expect(deletes[1]!.deleteContentRange.range.startIndex).toBe(1);
+    // Splices apply in reverse document order, so the first paragraph's
+    // snapshot indices still hold when its turn comes.
+    const inserts = flat.filter((r) => r.insertText).map((r) => r.insertText.location.index);
+    expect(inserts).toEqual([21, 6]);
   });
 });
 
 describe('end-of-doc edits (issue #24)', () => {
   it('a region touching the doc end omits its trailing newline and swallows the range fully', async () => {
     const client = new FakeDocsClient(threeParagraphDoc());
-    await updateFromMarkdown(client, 'fake-doc', 'first.\n\nsecond.\n\nthird, EDITED.\n');
+    // A kind change still rebuilds (a same-kind edit is spliced, §85).
+    await updateFromMarkdown(client, 'fake-doc', 'first.\n\nsecond.\n\n## third, EDITED.\n');
     const flat = client.batches.flat() as Record<string, any>[];
     const insert = flat.find((r) => r.insertText)!;
     expect(insert.insertText.text).toBe('third, EDITED.'); // no trailing \n

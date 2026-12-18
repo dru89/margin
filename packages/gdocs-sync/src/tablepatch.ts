@@ -109,7 +109,7 @@ export function spliceRequests(base: number, edit: TextEdit): Record<string, unk
  * returns pairs [oldIndex, newIndex] in order, maximizing the summed
  * `score` of paired items. A negative score forbids the pairing.
  */
-function align(n: number, m: number, score: (i: number, j: number) => number): [number, number][] {
+export function align(n: number, m: number, score: (i: number, j: number) => number): [number, number][] {
   const best: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
   for (let i = n - 1; i >= 0; i--) {
     for (let j = m - 1; j >= 0; j--) {

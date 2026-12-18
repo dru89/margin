@@ -74,6 +74,27 @@ edits elsewhere in the table touched none of them. Fixture doc:
 `1xa_-X73FA3gkrB_5Jbyj3KsDdjkHtCbls0-5hs86NpU` (consumed by the push;
 markdown in `test/fixtures/table-comments/`).
 
+## Finding 5 — prose splices keep comments; rebuilds can misplace them (2026-12-18)
+
+Fixture: paragraphs, a heading and a quote with nine UI-made comments
+(one spanning four words, one on bold text before a link). One push
+(DECISIONS §85) added words before, after and inside commented text,
+appended after a link, edited the heading and the quote, replaced a
+commented word, and inserted and deleted paragraphs around an untouched
+commented one. Verdict (UI, after reload): **all nine stayed anchored**,
+same behavior as the table cells in Finding 4.
+
+The first run of that fixture hit a differ gap: a run of consecutive
+edited blocks paired only one block as a modify, so six paragraphs were
+deleted and rebuilt. Their comments were orphaned as expected, but one
+of them also **came back attached to the wrong text**, a five-character
+range in another paragraph that held the spliced paragraph's original
+anchor position, while that paragraph's own comment disappeared. So a
+rebuild is not just lossy; it can misattach. Every avoided rebuild
+matters. Fixture docs: `1-carp3U52cGAbbr4XEvVfbBhEqyj3Fe8Vwf3U4GlBuo`
+(the misattached run), `1wCXagyB8O0_r6gaCgaVhWeHxP4Z5XZe9WGHNblV0PLs`
+(all nine kept); markdown in `test/fixtures/prose-comments/`.
+
 ## Not yet probed (needs fresh UI-decorated fixtures)
 
 Suggesting-mode interaction with the splice; concurrent edits during a
