@@ -2016,11 +2016,21 @@ sends 15 requests".
 ## 80. gdocs-sync publishes from GitHub Actions with trusted publishing
 
 Releases were `npm publish` from a laptop signed in to npm. They now
-run in `.github/workflows/gdocs-sync-publish.yml` on a
+start in `.github/workflows/gdocs-sync-publish.yml` on a
 `gdocs-sync-v<version>` tag, authenticated by npm trusted publishing
 (OIDC). No npm token exists on any machine or in repo secrets, and
 every release carries provenance naming the commit and workflow run
 that built it.
+
+The workflow **stages** the release (`npm stage publish`); it never
+publishes. A maintainer approves with 2FA before anything is public.
+npm itself recommends this over letting a trusted publisher publish
+directly. Without it, anyone who can push a tag (a leaked GitHub
+token, a compromised Action) ships code to every machine with `gdocs`
+installed globally, and that CLI holds a Google Drive token. The cost
+is one approval per release. The trusted publisher on npmjs.com has
+"Allow npm publish" and "Allow npm dist-tag" both unchecked, so the
+workflow *cannot* publish even if edited to try.
 
 The workflow refuses two things. A tag that doesn't match
 `package.json` would publish a version nobody chose. A commit that

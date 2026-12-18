@@ -1,6 +1,10 @@
 name: Publish gdocs-sync
 
-# Pushing a tag `gdocs-sync-v<version>` publishes @dru89/gdocs-sync to npm.
+# Pushing a tag `gdocs-sync-v<version>` STAGES @dru89/gdocs-sync on npm.
+# Nothing goes public until a maintainer approves it with 2FA
+# (`npm stage list`, then `npm stage approve <stage-id>`): the workflow
+# can prepare a release but never ship one on its own.
+#
 # Authentication is npm trusted publishing (OIDC): no token is stored
 # anywhere. npm trusts this repo + this workflow FILENAME, configured
 # once in the package's settings on npmjs.com — renaming this file breaks
@@ -39,8 +43,8 @@ jobs:
           cache: npm
           cache-dependency-path: packages/gdocs-sync/package-lock.json
           registry-url: https://registry.npmjs.org
-      # Trusted publishing needs npm >= 11.5.1.
-      - run: npm install -g npm@^11.5.1
+      # `npm stage` is known present in 11.16; trusted publishing needs >= 11.5.1.
+      - run: npm install -g npm@^11.16.0
 
       - name: Tag matches package version
         run: |
@@ -61,5 +65,9 @@ jobs:
           fi
 
       - run: npm ci
-      # prepublishOnly runs typecheck, the offline suite and the build.
-      - run: npm publish
+      # Explicit rather than left to prepublishOnly: the stage docs don't
+      # say whether staging runs lifecycle scripts.
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npm stage publish

@@ -80,12 +80,24 @@ git tag gdocs-sync-v<x.y.z> origin/main && git push origin gdocs-sync-v<x.y.z>  
 ```
 
 `.github/workflows/gdocs-sync-publish.yml` checks that the tag matches
-`package.json` and that the commit is on `main`, then runs `npm publish`
-(whose `prepublishOnly` runs typecheck, the offline suite and the build).
-It authenticates with npm trusted publishing, so there is no token to
-rotate. The trust is configured once on npmjs.com under the package's
-Settings → Trusted publisher: GitHub Actions, owner `dru89`, repository
-`margin`, workflow `gdocs-sync-publish.yml`, no environment. Renaming
+`package.json` and that the commit is on `main`, runs typecheck, the
+offline suite and the build, then **stages** the version with
+`npm stage publish`. Staged means uploaded but not public: someone with
+2FA on the npm account approves it before it ships.
+
+```bash
+npm stage list @dru89/gdocs-sync      # find the stage id
+npm stage approve <stage-id>          # prompts for 2FA; this is the release
+```
+
+Approving needs a signed-in npm session somewhere. npmjs.com may also
+offer approval in the package's settings; the CLI docs only describe the
+command. The workflow authenticates with npm trusted publishing, so
+there is no token to rotate. The trust is configured once on npmjs.com
+under the package's Settings → Trusted publisher: GitHub Actions, owner
+`dru89`, repository `margin`, workflow `gdocs-sync-publish.yml`, no
+environment, with **both** "Allow npm publish" and "Allow npm dist-tag"
+left unchecked (staging is always allowed). Renaming
 the workflow file breaks publishing until that setting matches again.
 
 ## Layout
