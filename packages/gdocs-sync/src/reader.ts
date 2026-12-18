@@ -207,9 +207,15 @@ export function docToBlocks(doc: GDocDocument, skipElements = 0): ReadBlock[] {
             throw new Error('Table has merged cells — not supported by gdocs-sync yet.');
           }
           const cellSpans: InlineSpan[] = [];
+          let paragraphs = 0;
           for (const inner of cell.content ?? []) {
             if (inner.table) throw new Error('Nested tables are not supported by gdocs-sync yet.');
-            if (inner.paragraph) cellSpans.push(...spansOf(doc, inner.paragraph));
+            if (!inner.paragraph) continue;
+            // Paragraph breaks inside a cell read as a plain '\n'
+            // (`<br><br>` in markdown, §87); they used to be dropped,
+            // gluing the paragraphs' text together.
+            if (paragraphs++ > 0) cellSpans.push({ text: '\n' });
+            cellSpans.push(...spansOf(doc, inner.paragraph));
           }
           const first = cell.content?.[0]?.startIndex;
           if (first !== undefined) {

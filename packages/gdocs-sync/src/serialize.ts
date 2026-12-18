@@ -73,31 +73,48 @@ export function serializeSpans(spans: InlineSpan[]): string {
   return inlineMarkdown(spans).replace(/\u000b/g, '  \n');
 }
 
-function serializeListItem(item: ListItem, ordinal: number): string {
-  const indent = '  '.repeat(item.depth);
+function serializeListItem(item: ListItem, ordinal: number, indentWidth: number): string {
+  const indent = ' '.repeat(indentWidth);
   const marker = item.ordered ? `${ordinal}.` : '-';
   const box = item.checked === undefined ? '' : item.checked ? '[x] ' : '[ ] ';
-  return `${indent}${marker} ${box}${serializeSpans(item.spans)}`;
+  // Lines after a hard break are indented to the item's content column,
+  // so they read as part of the item rather than as lazy continuations
+  // (§87; both parse the same).
+  const cont = ' '.repeat(indentWidth + marker.length + 1);
+  return `${indent}${marker} ${box}${serializeSpans(item.spans).replace(/\n/g, `\n${cont}`)}`;
 }
 
+/**
+ * A nested item is indented to its parent's content column, not a fixed
+ * two spaces per level (§87): under `1.` that is three spaces, under
+ * `10.` four. With two, a bullet under a numbered item parsed as a new
+ * top-level list, so a fetch-then-push split nested numbered lists apart.
+ */
 function serializeList(items: ListItem[]): string {
   const lines: string[] = [];
   const counters = new Map<number, number>();
+  // Content column of the most recent item at each depth.
+  const contentCol = new Map<number, number>();
   for (const item of items) {
     const count = (counters.get(item.depth) ?? 0) + 1;
     counters.set(item.depth, count);
-    // Reset deeper counters when we come back up.
+    // Reset deeper counters and columns when we come back up.
     for (const depth of [...counters.keys()]) if (depth > item.depth) counters.delete(depth);
-    lines.push(serializeListItem(item, count));
+    for (const depth of [...contentCol.keys()]) if (depth >= item.depth) contentCol.delete(depth);
+    const indent = item.depth === 0 ? 0 : (contentCol.get(item.depth - 1) ?? 2 * item.depth);
+    lines.push(serializeListItem(item, count, indent));
+    const marker = item.ordered ? `${count}.` : '-';
+    contentCol.set(item.depth, indent + marker.length + 1);
   }
   return lines.join('\n');
 }
 
 function serializeTable(rows: InlineSpan[][][]): string {
-  // A table row is one line: soft line breaks inside a cell go out as
-  // `<br>`, which the parser reads back as the same break (§84).
+  // A table row is one line: a line break inside a cell goes out as
+  // `<br>` and a paragraph break as `<br><br>`, which the parser reads
+  // back as the same breaks (§84, §87).
   const cell = (spans: InlineSpan[]): string =>
-    inlineMarkdown(spans).replace(/\u000b/g, '<br>').trim().replace(/\|/g, '\\|').replace(/\n/g, ' ');
+    inlineMarkdown(spans).replace(/\n/g, '<br><br>').replace(/\u000b/g, '<br>').trim().replace(/\|/g, '\\|').replace(/\n/g, ' ');
   const header = rows[0] ?? [];
   const cols = Math.max(1, ...rows.map((r) => r.length));
   const line = (cells: InlineSpan[][]): string =>
