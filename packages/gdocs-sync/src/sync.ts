@@ -207,7 +207,7 @@ function widthReconcileRequests(
  * padding, header row shading, zebra banding, pinned header. Cell-style
  * requests address cells by table position, not text index — safe after
  * fills in the same batch. Shared by the fill and the in-place patch
- * (§83), where inserted or reordered rows need the banding redone.
+ * (§84), where inserted or reordered rows need the banding redone.
  */
 export function tableChromeRequests(tableStartIndex: number, rowCount: number, columns: number): GDocRequest[] {
   const tStart = { index: tableStartIndex };
@@ -301,7 +301,7 @@ async function locateTable(
 }
 
 /**
- * Patch a table in place to match `rows` (issue #26, DECISIONS §83):
+ * Patch a table in place to match `rows` (issue #26, DECISIONS §84):
  * delete and insert only the rows/columns that went away or are new,
  * then edit each cell's text with the anchor-preserving splice, then
  * restyle. Comments anchored in untouched cells, and in untouched words
@@ -795,7 +795,7 @@ export async function createFromMarkdown(
 
 export interface UpdatePlan {
   regions: number;
-  /** Tables patched in place rather than rebuilt (§83). */
+  /** Tables patched in place rather than rebuilt (§84). */
   tablePatches?: number;
   /** Styling-only blocks patched in place (comments untouched). */
   restyles?: number;
@@ -1038,7 +1038,7 @@ export async function updateFromMarkdown(
     }
   }
   // Changed tables last but one, each against a fresh read: they were
-  // kept out of the regions and are patched in place (§83). After the
+  // kept out of the regions and are patched in place (§84). After the
   // regions and meta, the doc's tables line up with the markdown's.
   const mdTableOrdinal = (newIndex: number) =>
     mdBlocks.slice(0, newIndex).filter((b) => b.kind === 'table').length;

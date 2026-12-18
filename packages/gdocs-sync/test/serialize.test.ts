@@ -58,7 +58,7 @@ describe('serializer — round-trip property (fetch path)', () => {
   });
 });
 
-describe('line breaks inside table cells (§83)', () => {
+describe('line breaks inside table cells (§84)', () => {
   it('<br> parses to a soft break and serializes back to <br>', async () => {
     const { mdToCanonical } = await import('../src/sync.ts');
     const md = '| A | B |\n| --- | --- |\n| x | first<br>second **b**<br/>third |\n';

@@ -1,7 +1,7 @@
 /**
- * Tables patch in place (#26, DECISIONS §83). This tier checks the
+ * Tables patch in place (#26, DECISIONS §84). This tier checks the
  * outcome text and convergence; anchor survival is UI-only (splice-
- * findings Finding 0) and was verified by hand, recorded in §83.
+ * findings Finding 0) and was verified by hand, recorded in §84.
  */
 import { describe, expect, it } from 'vitest';
 import { createFromMarkdown, fetchAsMarkdown, updateFromMarkdown } from '../../src/sync.ts';
@@ -37,7 +37,7 @@ const cases: [string, string][] = [
   ['cell edit plus a paragraph edit above', edit((r) => (r[3] = r[3]!.replace('Identity', 'Identity eng'), r)).replace(/^/, '') ],
 ];
 
-describe.skipIf(!token)('tables patch in place (§83)', () => {
+describe.skipIf(!token)('tables patch in place (§84)', () => {
   for (const [label, next] of cases) {
     it(label, async () => {
       const { documentId } = await createFromMarkdown(client!, `gdocs-sync patch ${Date.now()}`, doc(base));

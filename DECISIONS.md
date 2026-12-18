@@ -2105,7 +2105,7 @@ block above and writes into it, since text can't be inserted at a
 table's own start index. After another table, it writes into the
 separator.
 
-## 83. Changed tables are patched in place, not rebuilt (#26, tables)
+## 84. Changed tables are patched in place, not rebuilt (#26, tables)
 
 A push rebuilt any table whose text changed: delete the whole table,
 insert a new one. Every comment anchored anywhere in it, including in

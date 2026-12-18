@@ -1,5 +1,5 @@
 /**
- * In-place table patching (#26, DECISIONS §83): the planner decides
+ * In-place table patching (#26, DECISIONS §84): the planner decides
  * what survives. Anchor survival itself is only observable in the Docs
  * UI (splice-findings Finding 0); these cases pin the edits that make it
  * possible: untouched text is never deleted, replacements are spliced.
@@ -14,7 +14,7 @@ function apply(text: string, edits: TextEdit[]): string {
   return out;
 }
 
-describe('cell text edits keep untouched text (§83)', () => {
+describe('cell text edits keep untouched text (§84)', () => {
   const cases: [string, string, string][] = [
     ['text added before the commented words', 'owner signs in', 'the owner signs in'],
     ['text added after', 'owner signs in', 'owner signs in today'],
@@ -65,7 +65,7 @@ describe('the splice holds a replaced range open (splice-findings Finding 1)', (
   });
 });
 
-describe('rows and columns pair with what they were (§83)', () => {
+describe('rows and columns pair with what they were (§84)', () => {
   const base = [
     ['#', 'Item', 'Owner'],
     ['1', 'Login gating', 'Drew'],

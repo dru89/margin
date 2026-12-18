@@ -87,7 +87,7 @@ export function diffBlocks(oldBlocks: CanonicalBlock[], newBlocks: CanonicalBloc
   // delete + insert and be rebuilt, orphaning every comment in it. The
   // k-th deleted table in a run pairs with the k-th inserted one, and the
   // run is reordered around each pair so old/new order still holds
-  // (§83). Table modifies are patched in place, never rebuilt.
+  // (§84). Table modifies are patched in place, never rebuilt.
   const paired = pairTablesInRuns(raw);
 
   // Fuse delete+insert of the same kind (and heading level) into modify.

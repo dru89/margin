@@ -1,5 +1,5 @@
 /**
- * In-place table patching (issue #26, DECISIONS §83): turn the table
+ * In-place table patching (issue #26, DECISIONS §84): turn the table
  * that is in the doc into the table the markdown wants without deleting
  * text that didn't change, so comments anchored in untouched cells — and
  * in untouched words of edited cells — survive.

@@ -171,7 +171,7 @@ function spansOf(
         break;
       case 'html':
         // `<br>` is the only line break GFM allows inside a table cell;
-        // anywhere it appears it means a soft line break (§83).
+        // anywhere it appears it means a soft line break (§84).
         if (/^<br\s*\/?>$/i.test(node.value.trim())) {
           out.push({ ...inherit, text: '\u000b' });
           break;

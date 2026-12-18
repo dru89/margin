@@ -62,7 +62,7 @@ Consequences for the splice implementation:
 Fixture: a doc with four tables and ten UI-made comments on tokens in
 table cells (one spanning three words, one on bold text next to a link,
 one on the second line of a multi-line cell). One push applied, through
-the in-place table patch (DECISIONS §83): words added before, after and
+the in-place table patch (DECISIONS §84): words added before, after and
 inside commented text; text appended after a link; the first line of a
 multi-line cell edited; a commented word replaced outright; rows
 inserted and removed above and below a commented row; columns removed
