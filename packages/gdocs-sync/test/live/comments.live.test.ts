@@ -8,8 +8,10 @@ import { describe, expect, it } from 'vitest';
 import { fetchComments, replyToComment, resolveComment } from '../../src/comments.ts';
 import { createFromMarkdown } from '../../src/sync.ts';
 import { getAccessToken } from '../../src/auth.ts';
-import { client, drive, token, trackDoc } from './harness.ts';
+import { client, drive, fixtureSkipReason, token, trackDoc } from './harness.ts';
 import { CP_ANCHORS_FIXTURE_DOC_ID } from './fixtures.ts';
+
+const fixtureUnreadable = await fixtureSkipReason(CP_ANCHORS_FIXTURE_DOC_ID);
 
 const tok = async () => (await getAccessToken())!;
 
@@ -58,7 +60,7 @@ describe.skipIf(!token)('comments module (live)', () => {
     expect(open!.find((r) => r.id === created.id)).toBeUndefined();
   });
 
-  it('durable fixture: hand-made anchored threads parse with quotes and the human reply', async () => {
+  it.skipIf(fixtureUnreadable !== null)('durable fixture: hand-made anchored threads parse with quotes and the human reply', async () => {
     const records = await fetchComments(tok, CP_ANCHORS_FIXTURE_DOC_ID);
     expect(records).not.toBeNull();
     const anchored = records!.filter((r) => r.anchored);
