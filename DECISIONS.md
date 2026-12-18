@@ -2043,3 +2043,64 @@ trust on npmjs.com is keyed to the workflow's filename, so renaming
 the file is a release-breaking change until that setting is updated.
 The manual path still works for anyone signed in to npm, but it isn't
 the documented one.
+
+## 81. A push repairs tables it didn't rebuild: stray blanks and old widths
+
+0.7.0's table fixes only applied to tables a push rewrote. A table
+whose text didn't change kept whatever an older version or an earlier
+push had left: blank lines above it, and column widths from the old
+468pt fit (an `A10` column at 29pt, wrapping mid-word). Worse, a stray
+blank between a paragraph and a table defeated 0.7.0's absorb check,
+which needs the block before a rebuilt region to end exactly where the
+region starts. So a rebuild added a second blank instead of removing
+the first.
+
+**Blank lines.** Before diffing, every push removes runs of empty,
+bullet-less paragraphs directly above a table or callout. Markdown
+can't express one, so any there is an artifact. The API refuses to
+delete the paragraph directly above a table, so the run goes by
+deleting from the preceding paragraph's newline to just before the
+last blank's. The preceding paragraph merges into that last newline
+and keeps its own style, text and bullet; this was verified live for a
+paragraph, a heading and a list item. Between two tables one separator
+is mandatory, so only extras go. An empty list item is content, not a
+blank, and stays. Running this first also restores the absorb check.
+
+**Widths.** After the regions apply, every push compares each table's
+column widths with the planned ones and sends
+`updateTableColumnProperties` for any column that differs. That is a
+style-only request: no text, comment or suggestion is touched, so this
+runs on every push rather than behind a flag. Its one consequence is
+that a column someone resized by hand in Docs goes back to the planned
+width on the next push. The markdown owns the layout. A doc already at
+the planned widths gets no requests, so RT-1 holds.
+
+**Pageless budget 660pt, up from 540.** Measured in Docs at a wide
+window, the pageless text column stops at about 667pt, and narrower
+tables render centered in it. With 540 the Assumptions table's two
+prose columns were still visibly cramped. 660 lets a wide table fill
+the column: Assumption and Basis went from 240/198 to 327/291 on the
+reference doc. On a narrow window the column is narrower than 660 and
+Docs scrolls the table; that was accepted for the common wide-window
+case.
+
+## 82. A rebuilt block directly above a table keeps the table's newline
+
+The API refuses to delete the newline directly above a table (§56).
+A region rebuild deletes its old blocks whole, newline included. So
+once a block sat flush against a table, editing it failed the entire
+push with "Invalid deletion range". That was always true for plain
+paragraphs (§56 absorbed their newline). 0.7.0 made it true for
+headings, lists and quotes too.
+
+A region that ends directly above a table now deletes up to but not
+including that newline, and its rebuilt content ends on it. This is
+the same move the doc-end case makes (`omitTrailingNewline`). The
+builder already clears bullets and sets the named style across its
+whole range, so the kept newline takes on the new block's paragraph
+style. A region that only deletes the block above a table merges the
+block before it into the kept newline instead, which leaves no blank.
+An insert-only region above a table splits an empty paragraph off the
+block above and writes into it, since text can't be inserted at a
+table's own start index. After another table, it writes into the
+separator.

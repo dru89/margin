@@ -45,6 +45,9 @@ export interface GDocStructuralElement {
   table?: {
     rows?: number;
     columns?: number;
+    tableStyle?: {
+      tableColumnProperties?: { widthType?: string; width?: { magnitude?: number } }[];
+    };
     tableRows?: {
       tableCells?: {
         content?: GDocStructuralElement[];

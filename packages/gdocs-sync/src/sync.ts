@@ -121,6 +121,86 @@ function leftoverNewlineRequests(doc: GDocDocument, table: GDocStructuralElement
   ];
 }
 
+/** An empty, bullet-less paragraph: what a stray blank line is in Docs. */
+function isBlankParagraph(el: GDocStructuralElement | undefined): boolean {
+  const para = el?.paragraph;
+  if (!para || para.bullet) return false;
+  const els = para.elements ?? [];
+  return els.length === 1 && els[0]!.textRun?.content === '\n';
+}
+
+/**
+ * Remove blank lines that earlier pushes (or older versions) left above
+ * tables and callouts (DECISIONS §81). Markdown can't express a blank
+ * paragraph before a table, so any there is an artifact. The API refuses
+ * to delete the paragraph directly above a table, so the run is removed
+ * by deleting from the preceding paragraph's newline to just before the
+ * last blank's: the preceding paragraph merges into that last blank and
+ * keeps its own style and text. Between two tables one separator is
+ * mandatory, so only the extras go. Returns deletes in reverse document
+ * order, ready for one batch.
+ */
+export function blankBeforeTableRequests(doc: GDocDocument): GDocRequest[] {
+  const content = doc.body?.content ?? [];
+  const requests: GDocRequest[] = [];
+  for (let i = 0; i < content.length; i++) {
+    if (!content[i]!.table) continue;
+    let first = i;
+    while (first > 0 && isBlankParagraph(content[first - 1])) first--;
+    const blanks = i - first;
+    if (blanks === 0) continue;
+    const last = content[i - 1]!;
+    const before = content[first - 1];
+    let range: { startIndex: number; endIndex: number } | null = null;
+    if (before?.paragraph && before.endIndex !== undefined && last.endIndex !== undefined) {
+      range = { startIndex: before.endIndex - 1, endIndex: last.endIndex - 1 };
+    } else if (blanks > 1) {
+      // After a table (or at the doc start): keep the one Docs requires.
+      const firstBlank = content[first]!;
+      if (firstBlank.startIndex !== undefined && last.startIndex !== undefined) {
+        range = { startIndex: firstBlank.startIndex, endIndex: last.startIndex };
+      }
+    }
+    if (range && range.endIndex > range.startIndex) {
+      requests.push({ deleteContentRange: { range } });
+    }
+  }
+  return requests.reverse();
+}
+
+/**
+ * Column widths for tables the push didn't rebuild (DECISIONS §81). A
+ * table whose text is unchanged is never rewritten, so without this it
+ * keeps whatever widths an older version (or a hand resize) gave it.
+ * Style-only: one updateTableColumnProperties per differing column; no
+ * text or comment is touched. Matches doc tables to markdown tables in
+ * order — after the regions apply, the doc's tables ARE the markdown's.
+ */
+function widthReconcileRequests(
+  doc: GDocDocument,
+  readBlocks: { block: CanonicalBlock; startIndex: number }[],
+  planned: number[][],
+): GDocRequest[] {
+  const byStart = new Map((doc.body?.content ?? []).map((el) => [el.startIndex, el]));
+  const tables = readBlocks.filter((r) => r.block.kind === 'table');
+  if (tables.length !== planned.length) return [];
+  const requests: GDocRequest[] = [];
+  tables.forEach((r, t) => {
+    const props = byStart.get(r.startIndex)?.table?.tableStyle?.tableColumnProperties ?? [];
+    const want = planned[t]!;
+    if (props.length !== want.length) return;
+    want.forEach((w, c) => {
+      const have = props[c];
+      if (have?.widthType === 'FIXED_WIDTH' && Math.abs((have.width?.magnitude ?? 0) - w) < 0.5) return;
+      requests.push(...columnWidthRequests(r.startIndex, [w]).map((req) => {
+        (req as { updateTableColumnProperties: { columnIndices: number[] } }).updateTableColumnProperties.columnIndices = [c];
+        return req;
+      }));
+    });
+  });
+  return requests;
+}
+
 function nthTable(doc: GDocDocument, n: number): GDocStructuralElement | null {
   let seen = 0;
   for (const el of doc.body?.content ?? []) {
@@ -634,7 +714,7 @@ export async function updateFromMarkdown(
   markdown: string,
   options?: SyncOptions,
 ): Promise<UpdatePlan> {
-  const doc = await client.getDocument(docId);
+  let doc = await client.getDocument(docId);
   // Pending suggestions poison both diff and indices: the original-text
   // view diffs correctly but its indices don't match the stored content
   // batchUpdate writes against; the inline view has usable indices but
@@ -645,6 +725,17 @@ export async function updateFromMarkdown(
       'Document has pending suggested edits — resolve them in Google Docs (or pull first) before pushing.',
     );
   }
+  // Clear stray blank lines above tables before diffing (§81): they are
+  // invisible to the reader, so the diff can't see them, and they defeat
+  // the region absorb below (the block before a region must end exactly
+  // where the region starts).
+  let requestsSent = 0;
+  const blankCleanup = blankBeforeTableRequests(doc);
+  if (blankCleanup.length > 0) {
+    await client.batchUpdate(docId, blankCleanup, doc.revisionId);
+    requestsSent += blankCleanup.length;
+    doc = await client.getDocument(docId);
+  }
   const docMeta = parseDocMeta(doc);
   const readBlocks = docToBlocks(doc, docMeta.consumedElements);
   const { meta: mdMeta, blocks: mdBlocks } = mdToCanonicalWithMeta(markdown);
@@ -652,12 +743,8 @@ export async function updateFromMarkdown(
   const ops = diffBlocks(readBlocks.map((r) => r.block), mdBlocks);
   const regions = planRegions(ops);
   const restyles = ops.filter((op) => op.op === 'restyle');
-  if (regions.length === 0 && restyles.length === 0 && !metaChanged) {
-    return { regions: 0, restyles: 0, requestsSent: 0 };
-  }
 
   const endIndex = docEndIndex(doc);
-  let requestsSent = 0;
 
   // Restyles FIRST: pure style patches against read-snapshot indices,
   // valid before any region edit moves content. No deletes → comments
@@ -705,17 +792,41 @@ export async function updateFromMarkdown(
       region.oldEnd === readBlocks.length &&
       region.blocks.length > 0 &&
       region.blocks[region.blocks.length - 1]!.kind !== 'table';
+    // A region that ends directly above a table can't delete the newline
+    // there: the API refuses the newline before a table (§56). Keep it and
+    // let the rebuilt content end on it, like the doc-end case (§82).
+    const nextIdx = region.oldEnd > region.oldStart ? region.oldEnd : region.insertBeforeOld;
+    const next = readBlocks[nextIdx];
+    const nextIsTable = next !== undefined && (next.block.kind === 'table' || next.block.kind === 'callout');
+    const precedingBlock = (idx: number) => (idx >= 0 ? readBlocks[idx] : undefined);
+    const isFlowBlock = (b: (typeof readBlocks)[number] | undefined) =>
+      b !== undefined && b.block.kind !== 'table' && b.block.kind !== 'callout';
+    let keepsTableNewline = false;
     if (region.oldEnd > region.oldStart) {
       const start = readBlocks[region.oldStart]!.startIndex;
-      // The final segment newline cannot be deleted (lesson 13).
-      const end = touchesEnd
-        ? endIndex - 1
-        : Math.min(readBlocks[region.oldEnd - 1]!.endIndex, endIndex - 1);
-      if (end > start) {
+      const blockEnd = readBlocks[region.oldEnd - 1]!.endIndex;
+      const aboveTable = nextIsTable && blockEnd === next!.startIndex;
+      let delStart = start;
+      let end: number;
+      if (aboveTable) {
+        end = blockEnd - 1;
+        const prev = precedingBlock(region.oldStart - 1);
+        if (region.blocks.length === 0 && isFlowBlock(prev) && prev!.endIndex === start) {
+          // Pure deletion: merge the block before into the kept newline
+          // rather than leave a blank line above the table.
+          delStart = start - 1;
+        } else {
+          keepsTableNewline = region.blocks.length > 0;
+        }
+      } else {
+        // The final segment newline cannot be deleted (lesson 13).
+        end = touchesEnd ? endIndex - 1 : Math.min(blockEnd, endIndex - 1);
+      }
+      if (end > delStart) {
         const revision = await revisionOf(client, docId);
         await client.batchUpdate(
           docId,
-          [{ deleteContentRange: { range: { startIndex: start, endIndex: end } } }],
+          [{ deleteContentRange: { range: { startIndex: delStart, endIndex: end } } }],
           revision,
         );
         requestsSent += 1;
@@ -726,6 +837,25 @@ export async function updateFromMarkdown(
         region.insertBeforeOld < readBlocks.length
           ? readBlocks[region.insertBeforeOld]!.startIndex
           : endIndex - 1;
+      if (nextIsTable && region.blocks.length > 0) {
+        const prev = precedingBlock(region.insertBeforeOld - 1);
+        if (isFlowBlock(prev) && prev!.endIndex === insertAt) {
+          // Split an empty paragraph off the block above and write into
+          // it: text can't be inserted at a table's own start index.
+          const revision = await revisionOf(client, docId);
+          await client.batchUpdate(
+            docId,
+            [{ insertText: { location: { index: insertAt - 1 }, text: '\n' } }],
+            revision,
+          );
+          requestsSent += 1;
+        } else {
+          // After another table (or at the doc start) the paragraph above
+          // is the separator: write into it.
+          insertAt -= 1;
+        }
+        keepsTableNewline = true;
+      }
     }
     // The block just before the region, if it ends exactly where the
     // region starts, offers its newline to a leading table. Tables and
@@ -750,7 +880,7 @@ export async function updateFromMarkdown(
       tableWidths: widths,
       tableBudgetPt,
       images,
-      omitTrailingNewline: touchesEnd,
+      omitTrailingNewline: touchesEnd || keepsTableNewline,
       absorbLeadingNewline,
     });
   }
@@ -771,6 +901,18 @@ export async function updateFromMarkdown(
       await client.batchUpdate(docId, requests, revision);
       requestsSent += requests.length;
     }
+  }
+  // Widths last, against a fresh read: tables the regions didn't rebuild
+  // still carry whatever layout they had (§81).
+  const settled = await client.getDocument(docId);
+  const widthFixes = widthReconcileRequests(
+    settled,
+    docToBlocks(settled, parseDocMeta(settled).consumedElements),
+    allWidths,
+  );
+  if (widthFixes.length > 0) {
+    await client.batchUpdate(docId, widthFixes, settled.revisionId);
+    requestsSent += widthFixes.length;
   }
   return { regions: regions.length + (metaChanged ? 1 : 0), restyles: restyles.length, requestsSent };
 }
