@@ -57,10 +57,25 @@ Consequences for the splice implementation:
   *the range must never hit zero width, and growth happens only via
   strictly-interior insertion.*
 
+## Finding 4 — cell-level patches keep comments in table cells (2026-12-18)
+
+Fixture: a doc with four tables and ten UI-made comments on tokens in
+table cells (one spanning three words, one on bold text next to a link,
+one on the second line of a multi-line cell). One push applied, through
+the in-place table patch (DECISIONS §83): words added before, after and
+inside commented text; text appended after a link; the first line of a
+multi-line cell edited; a commented word replaced outright; rows
+inserted and removed above and below a commented row; columns removed
+before and added after a commented cell, and the reverse. Verdict (UI,
+after reload): **all ten comments stayed anchored.** Inserted text at a
+comment's edge stayed outside it, interior inserts grew the highlight,
+the replaced word carried its comment (the splice), and structural
+edits elsewhere in the table touched none of them. Fixture doc:
+`1xa_-X73FA3gkrB_5Jbyj3KsDdjkHtCbls0-5hs86NpU` (consumed by the push;
+markdown in `test/fixtures/table-comments/`).
+
 ## Not yet probed (needs fresh UI-decorated fixtures)
 
 Suggesting-mode interaction with the splice; concurrent edits during a
-splice; anchors spanning multiple blocks; anchors inside table cells
-under cell-level splices (the fixture's cell comment remains intact
-and unprobed — it is part of the durable read fixture, do not consume
-it).
+splice; anchors spanning multiple blocks; changing a commented table's header
+row (the patch pairs columns by header, then by content).

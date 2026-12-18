@@ -60,8 +60,10 @@ function serializeList(items: ListItem[]): string {
 }
 
 function serializeTable(rows: InlineSpan[][][]): string {
+  // A table row is one line: soft line breaks inside a cell go out as
+  // `<br>`, which the parser reads back as the same break (§83).
   const cell = (spans: InlineSpan[]): string =>
-    serializeSpans(spans).trim().replace(/\|/g, '\\|').replace(/\n/g, ' ');
+    spans.map(serializeSpan).join('').replace(/\u000b/g, '<br>').trim().replace(/\|/g, '\\|').replace(/\n/g, ' ');
   const header = rows[0] ?? [];
   const cols = Math.max(1, ...rows.map((r) => r.length));
   const line = (cells: InlineSpan[][]): string =>

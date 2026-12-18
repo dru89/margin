@@ -228,7 +228,8 @@ async function cmdPush(args: string[]): Promise<void> {
       const plan = await updateFromMarkdown(c, id, input.markdown, { baseDir, imageStager }).catch(
         (err) => explainOpenFailure(id, err),
       );
-      console.log(`updated: ${plan.regions} region(s), ${plan.requestsSent} request(s)`);
+      const patched = plan.tablePatches ? `, ${plan.tablePatches} table(s) patched in place` : '';
+      console.log(`updated: ${plan.regions} region(s)${patched}, ${plan.requestsSent} request(s)`);
       if (parsed.share) await shareTarget(id, parsed);
       console.log(`https://docs.google.com/document/d/${target}/edit`);
     } else {

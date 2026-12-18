@@ -2104,3 +2104,49 @@ An insert-only region above a table splits an empty paragraph off the
 block above and writes into it, since text can't be inserted at a
 table's own start index. After another table, it writes into the
 separator.
+
+## 83. Changed tables are patched in place, not rebuilt (#26, tables)
+
+A push rebuilt any table whose text changed: delete the whole table,
+insert a new one. Every comment anchored anywhere in it, including in
+cells nobody edited, came back as "Original content deleted" (CP-8,
+splice-findings Finding 2).
+
+A table → table `modify` is now patched in place, after the regions
+and meta apply and against a fresh read:
+
+- **Columns** pair by header text first, then by shared body content,
+  so a renamed header still pairs with its column. **Rows** pair by how
+  many of their paired cells match. Pairing beats delete+insert, so an
+  edited row stays the same row (`tablepatch.ts`).
+- **Shape** changes are only the rows and columns that went away or are
+  new: deletes from the end, then inserts in new order.
+- **Text** changes are a word-level diff per cell, applied as the
+  anchor-preserving splice. A replacement is inserted strictly inside
+  the old range and the old text deleted around it, so a comment on
+  exactly the replaced words carries over (Finding 1). A pure insert at
+  a comment's edge stays outside it, and one inside a comment grows it
+  (Finding 3).
+- **Styles** are re-applied to every cell from the markdown, through
+  the same `tableCellTextRequests` the fill uses (§79), plus the table
+  chrome, so links, bold and banding come out as on create. This is
+  style-only, so anchors are unaffected.
+
+The differ also pairs tables across a whole run of changes, not just
+when the deleted and inserted tables are adjacent. A table edited
+alongside the paragraph above it is still patched.
+
+Verified by hand in the Docs UI (splice-findings Finding 4): ten
+UI-made comments across every case in the issue all stayed anchored
+through one push. `tablepatch.live.test.ts` checks text and
+convergence for the same cases without comments.
+
+What still orphans: a comment whose whole text is deleted, one on a
+single replaced character (no interior insertion point), and anything
+in a row or column that is itself removed. Callouts (1×1 tables) still
+rebuild. Lists and code blocks, the rest of #26, are untouched here.
+
+`<br>` in a table cell is now a soft line break (Shift+Enter), and
+fetch writes cell line breaks back as `<br>`. GFM has no other way to
+break a line in a cell. Before, `<br>` arrived in Docs as literal text,
+and a cell's real line break collapsed to spaces on fetch.
