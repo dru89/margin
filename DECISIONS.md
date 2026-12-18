@@ -2228,3 +2228,36 @@ the run-pairing fix, rebuilt six of the paragraphs and also misattached
 one orphaned comment to unrelated text. A rebuild can be worse than
 lossy. Three `update.live` cases that asserted one rebuilt region for a
 paragraph edit now assert zero: the rule changed.
+
+## 86. `==highlight==` maps to a #FFE599 text background, both ways
+
+`==text==` is a common markdown extension, used by Obsidian among
+others, but it isn't GFM. Before this, it reached Docs as literal equals
+signs. Now it is a highlight in both directions:
+
+- **Parse.** Found after GFM parsing, across a block's spans, so a
+  highlight can wrap bold, italic and links. A delimiter is exactly two
+  `=` (`===` never is), outside inline code. An opener needs a non-space
+  after it and a closer a non-space before it, so `a == b` stays text,
+  and unpaired delimiters stay literal. GFM's `\=` escape is consumed by
+  the parser before a text pass could see it, so escaped equals signs
+  are swapped for a private-use character before parsing and restored
+  after: `=` in text, `\=` in code, where the backslash is literal.
+- **Push.** A highlighted span gets a `backgroundColor` of #FFE599,
+  Docs' "light yellow 2". Drew chose it over bright yellow; it reads as
+  a highlighter and is distinct from the paler comment-anchor shading,
+  checked side by side in the Docs UI. The base text-style reset now
+  includes `backgroundColor`, so removing `==` clears the highlight.
+- **Fetch.** Exactly that color, within float tolerance, reads back as
+  `==…==`. Consecutive highlighted spans share one pair of markers,
+  outermost. A literal `==` that could act as a delimiter is written
+  `\==`; ones that can't (`a == b`) are left readable.
+- **Diff.** Highlight is part of the style signature, so adding or
+  removing one is an in-place restyle, never a rebuild.
+
+Consequence of the reset: when a push touches a block (restyle, splice
+or rebuild), a background color a collaborator set by hand in that block
+is cleared. Their bold, italics and text color in a touched block were
+already reset to the markdown, so this is consistent. Untouched blocks
+keep everything, and other background colors are never read as
+highlights.

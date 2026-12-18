@@ -10,6 +10,7 @@
  * paragraph with indentStart ≥ 24pt; hr = empty paragraph with a
  * bottom border.
  */
+import { HIGHLIGHT_HEX } from './styles.ts';
 import type { CanonicalBlock, InlineSpan, ListItem } from './blocks.ts';
 import { coalesceCodeBlocks } from './blocks.ts';
 import { CALLOUTS, calloutTitleFor } from './styles.ts';
@@ -91,6 +92,7 @@ function spansOf(doc: GDocDocument, para: GDocParagraph): InlineSpan[] {
     if (style.italic) span.italic = true;
     if (style.strikethrough) span.strike = true;
     if (style.link?.url) span.link = style.link.url;
+    if (isHighlight(style.backgroundColor?.color?.rgbColor)) span.highlight = true;
     const font = style.weightedFontFamily?.fontFamily;
     if (font && MONO_FONTS.has(font)) span.code = true;
     spans.push(span);
@@ -108,6 +110,7 @@ function spansOf(doc: GDocDocument, para: GDocParagraph): InlineSpan[] {
       !!prev.italic === !!s.italic &&
       !!prev.strike === !!s.strike &&
       !!prev.code === !!s.code &&
+      !!prev.highlight === !!s.highlight &&
       !prev.chip &&
       !s.chip &&
       !prev.image &&
@@ -120,6 +123,19 @@ function spansOf(doc: GDocDocument, para: GDocParagraph): InlineSpan[] {
     }
   }
   return merged.filter((s) => s.text !== '');
+}
+
+/**
+ * Exactly our highlight color reads back as `==…==` (§86); any other
+ * text background is a collaborator's own styling and is left alone,
+ * as before. Docs stores channels as floats, hence the tolerance.
+ */
+function isHighlight(c: { red?: number; green?: number; blue?: number } | undefined): boolean {
+  if (!c) return false;
+  const hex = HIGHLIGHT_HEX;
+  const want = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
+  const have = [c.red ?? 0, c.green ?? 0, c.blue ?? 0];
+  return have.every((v, i) => Math.abs(v - want[i]!) < 0.004);
 }
 
 function headingLevel(named: string | undefined): number | null {

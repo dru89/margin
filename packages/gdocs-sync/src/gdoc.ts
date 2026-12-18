@@ -23,6 +23,7 @@ export interface GDocTextRun {
       strikethrough?: boolean;
       link?: { url?: string };
       weightedFontFamily?: { fontFamily?: string };
+      backgroundColor?: { color?: { rgbColor?: { red?: number; green?: number; blue?: number } } };
     };
   };
 }

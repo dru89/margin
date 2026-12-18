@@ -12,6 +12,8 @@ export interface InlineSpan {
   strike?: boolean;
   code?: boolean;
   link?: string;
+  /** `==text==` in markdown; a #FFE599 text background in Docs (§86). */
+  highlight?: boolean;
   /**
    * Inline image within text (issue #23). The span's text is U+FFFC
    * (object replacement character) — exactly one index unit on both

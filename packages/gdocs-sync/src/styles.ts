@@ -43,6 +43,8 @@ export function headingStyle(level: number): { look: TextLook; spacing: ParaSpac
 export const CODE: TextLook = { font: 'Roboto Mono', sizePt: 11, colorHex: '188038' };
 /** Docs' default link look — the API's link field does NOT auto-apply it. */
 export const LINK_COLOR_HEX = '1155CC';
+/** `==highlight==` background: Docs' "light yellow 2" (§86). Distinct from comment shading. */
+export const HIGHLIGHT_HEX = 'FFE599';
 
 export const CODE_SPACING: ParaSpacing = { beforePt: 0, afterPt: 2 };
 
