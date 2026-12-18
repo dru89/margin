@@ -2012,3 +2012,23 @@ carries both links (external URL and `#anchor`) on the right ranges.
 re-push after each, which must send zero requests. Both fail on the
 old fill; the live one reproduces the report's "re-push after create
 sends 15 requests".
+
+## 80. gdocs-sync publishes from GitHub Actions with trusted publishing
+
+Releases were `npm publish` from a laptop signed in to npm. They now
+run in `.github/workflows/gdocs-sync-publish.yml` on a
+`gdocs-sync-v<version>` tag, authenticated by npm trusted publishing
+(OIDC). No npm token exists on any machine or in repo secrets, and
+every release carries provenance naming the commit and workflow run
+that built it.
+
+The workflow refuses two things. A tag that doesn't match
+`package.json` would publish a version nobody chose. A commit that
+isn't on `main` would put code on npm that the repo's history doesn't
+contain. So the order is: bump in the PR, merge, tag `main`.
+
+The tag prefix keeps clear of the app's `v*` release trigger. The
+trust on npmjs.com is keyed to the workflow's filename, so renaming
+the file is a release-breaking change until that setting is updated.
+The manual path still works for anyone signed in to npm, but it isn't
+the documented one.
