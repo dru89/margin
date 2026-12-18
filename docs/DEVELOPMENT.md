@@ -68,6 +68,38 @@ macOS signing/notarization is optional until these repo secrets exist
 `MAC_CERTIFICATE_PASSWORD`, and for notarization `APPLE_ID`,
 `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID`.
 
+### gdocs-sync (npm)
+
+`@dru89/gdocs-sync` publishes from GitHub, not from a laptop
+(DECISIONS §80). Bump the version in the PR that carries the change,
+merge, then tag the merge on `main`:
+
+```bash
+cd packages/gdocs-sync && npm version <x.y.z> --no-git-tag-version   # in the PR
+git tag gdocs-sync-v<x.y.z> origin/main && git push origin gdocs-sync-v<x.y.z>   # after merge
+```
+
+`.github/workflows/gdocs-sync-publish.yml` checks that the tag matches
+`package.json` and that the commit is on `main`, runs typecheck, the
+offline suite and the build, then **stages** the version with
+`npm stage publish`. Staged means uploaded but not public: someone with
+2FA on the npm account approves it before it ships.
+
+```bash
+npm stage list @dru89/gdocs-sync      # find the stage id
+npm stage approve <stage-id>          # prompts for 2FA; this is the release
+```
+
+Approving needs a signed-in npm session somewhere. npmjs.com may also
+offer approval in the package's settings; the CLI docs only describe the
+command. The workflow authenticates with npm trusted publishing, so
+there is no token to rotate. The trust is configured once on npmjs.com
+under the package's Settings → Trusted publisher: GitHub Actions, owner
+`dru89`, repository `margin`, workflow `gdocs-sync-publish.yml`, no
+environment, with **both** "Allow npm publish" and "Allow npm dist-tag"
+left unchecked (staging is always allowed). Renaming
+the workflow file breaks publishing until that setting matches again.
+
 ## Layout
 
 ```

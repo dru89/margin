@@ -278,6 +278,30 @@ export function restyleListRequests(
 }
 
 /** Restyle table cells in place; header row keeps its chrome (issue #21). */
+/**
+ * Text styles for one table cell at `start`: the cell base (header:
+ * bold #333333; body: plain black, links cleared) then each span's
+ * inline styles. ONE implementation for the create/rebuild fill
+ * (sync.ts) and the in-place restyle — the fill kept its own copy that
+ * knew bold/italic/code but not links or strikethrough, so every
+ * rebuilt cell lost its links until the next push restyled them (§79).
+ */
+export function tableCellTextRequests(spans: InlineSpan[], start: number, row: number): GDocRequest[] {
+  if (spans.length === 0) return [];
+  const base =
+    row === 0
+      ? {
+          style: {
+            ...textStyleOf(BODY),
+            foregroundColor: rgb(TABLE_STYLE.header.textColorHex),
+            bold: true,
+          } as Record<string, unknown>,
+          fields: BODY_RESET.fields,
+        }
+      : BODY_RESET;
+  return spanStyleRequests(spans, start, base.style, base.fields);
+}
+
 export function restyleTableRequests(
   block: CanonicalBlock & { kind: 'table' },
   cellRanges: { row: number; col: number; start: number; end: number }[],
@@ -285,19 +309,8 @@ export function restyleTableRequests(
   const requests: GDocRequest[] = [];
   for (const cell of cellRanges) {
     const spans = block.rows[cell.row]?.[cell.col];
-    if (!spans || spans.length === 0) continue;
-    const base =
-      cell.row === 0
-        ? {
-            style: {
-              ...textStyleOf(BODY),
-              foregroundColor: rgb(TABLE_STYLE.header.textColorHex),
-              bold: true,
-            } as Record<string, unknown>,
-            fields: BODY_RESET.fields,
-          }
-        : BODY_RESET;
-    requests.push(...spanStyleRequests(spans, cell.start, base.style, base.fields));
+    if (!spans) continue;
+    requests.push(...tableCellTextRequests(spans, cell.start, cell.row));
   }
   return requests;
 }

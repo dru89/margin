@@ -1923,3 +1923,122 @@ what fraction of anchors survive. A couple of hundred lines, no
 packaging, no plugin. If anchors hold, the plan is sound *and* there is
 a real caller to design the API against. If they do not, that is worth
 knowing before building a seam rather than after.
+
+## 78. Tables: floor-aware page fit, a pageless budget, and no blank line above any table
+
+A doc pushed with `gdocs push` 0.6.2 came back needing hand fixes.
+Comparing it to the hand-tuned copy, element by element, showed three
+kinds of change and nothing else: wider columns, blank paragraphs
+removed above tables, and (from an earlier gpush.py create) the
+title's space-above. The first two are engine behavior.
+
+**Page fit takes width from slack, not from every column.** The old
+fit scaled every column by the same factor once a table overflowed
+468pt, so columns already at their unbreakable floor shrank too: an
+ID column sized for "OQ10" and a one-word "Blocks" column holding
+"Everything" both wrapped mid-word. Each column now carries a floor
+(longest token or bold header, plus padding) next to its natural
+width, and fit removes width from the slack above the floors in
+proportion to that slack. Floor-bound columns keep their width; the
+long-text columns, which wrap anyway, absorb the cut. Only when the
+floors alone overflow does the old water-fill run, over the floors.
+After this change the floor-bound columns land within a point of the
+hand-tuned widths.
+
+**Pageless tables get 540pt, not 468.** Docs are created pageless by
+default (issues #53, #54), and in pageless mode a table may run past
+the text column. The hand-tuned copy widened six of eight tables past
+468pt, to at most 547pt (7.6in). The budget is the doc's actual mode
+on update (read from `documentStyle`, so a user who flipped a doc to
+paged gets paged fit), the push option on create, and 468 for library
+callers that pass neither.
+
+**Wrap tier `28·√typical − 20` (reference: 26).** Before the fit
+squeezed them, the hand-tuned wrapping columns were 5–10% wider than
+the reference formula: "Who decides" 105 → 115, "Description" 228 →
+245, "Effect on testers" 178 → 187. 28 lands within a few points on
+each. The one-line tier matched the hand-tuned widths already and is
+unchanged.
+
+**Not changed: pooling.** Column 0 still pools by header prefix, so
+every `#` column in a doc shares the widest one's natural width. The
+hand-tuned copy un-pooled those (43/36/33pt across tables with
+different headers) while keeping identical-header tables identical.
+Tightening the key to the full header row would match that. It is a
+reference deviation for a few points of width and was left for a
+second data point.
+
+**No blank line above a table, after any block.** §56 absorbed the
+preceding newline only after a plain paragraph, because the absorbed
+block's old newline stays behind *after* the table in that block's
+style and read back as a phantom heading/list/quote. Probing showed
+the API refuses to delete the newline *before* a table but allows
+deleting that leftover one when a paragraph follows it. So the table
+now absorbs after any block, and the leftover is deleted in the same
+batch as the cell fills (first, since it sits past every cell). When
+a table follows instead, the leftover is the mandatory separator: it
+is restyled to body text and shrunk, as stacked tables already were.
+This also fixed the update path. A table rebuilt as the first block
+of a region was inserted at the start of the *next* block, so the
+auto-newline took that block's style: the empty HEADING_2 above the
+"Known gaps" table. A region now absorbs the newline of the block
+before it when that block ends exactly at the insertion point and is
+not a table or callout. Covered live by `blanks.live.test.ts`; the
+fake client does not model `insertTable`.
+
+## 79. One implementation of a table cell's text styles
+
+A push dropped every link in the table cells it wrote — on create,
+and in every row a region rebuild touched — and the next push put
+them back as style-only restyles. RT-1 ("identical re-push sends
+nothing") only held on the third push.
+
+The cause was two copies of the same rule. The in-place restyle
+styled cells through `spanStyleRequests`, which knows links and
+strikethrough. The fill in `applyBlocksAt` (create and rebuild) had
+its own loop that knew bold, italic and code, and its base reset
+cleared `link` explicitly. Nothing failed loudly: the diff saw the
+cell text match and the styles not, and quietly restyled.
+
+Both paths now call `tableCellTextRequests`. A side effect is that
+inline code in a freshly written cell gets the full code look (Roboto
+Mono, 11pt, green), which a restyled cell already had. Before, only
+the font changed on create, so the two paths also disagreed there.
+
+Tests: `tablefill.test.ts` runs offline against a fake doc that
+already holds the table being inserted, and asserts the fill batch
+carries both links (external URL and `#anchor`) on the right ranges.
+`tablelinks.live.test.ts` covers create plus a one-row rebuild with a
+re-push after each, which must send zero requests. Both fail on the
+old fill; the live one reproduces the report's "re-push after create
+sends 15 requests".
+
+## 80. gdocs-sync publishes from GitHub Actions with trusted publishing
+
+Releases were `npm publish` from a laptop signed in to npm. They now
+start in `.github/workflows/gdocs-sync-publish.yml` on a
+`gdocs-sync-v<version>` tag, authenticated by npm trusted publishing
+(OIDC). No npm token exists on any machine or in repo secrets, and
+every release carries provenance naming the commit and workflow run
+that built it.
+
+The workflow **stages** the release (`npm stage publish`); it never
+publishes. A maintainer approves with 2FA before anything is public.
+npm itself recommends this over letting a trusted publisher publish
+directly. Without it, anyone who can push a tag (a leaked GitHub
+token, a compromised Action) ships code to every machine with `gdocs`
+installed globally, and that CLI holds a Google Drive token. The cost
+is one approval per release. The trusted publisher on npmjs.com has
+"Allow npm publish" and "Allow npm dist-tag" both unchecked, so the
+workflow *cannot* publish even if edited to try.
+
+The workflow refuses two things. A tag that doesn't match
+`package.json` would publish a version nobody chose. A commit that
+isn't on `main` would put code on npm that the repo's history doesn't
+contain. So the order is: bump in the PR, merge, tag `main`.
+
+The tag prefix keeps clear of the app's `v*` release trigger. The
+trust on npmjs.com is keyed to the workflow's filename, so renaming
+the file is a release-breaking change until that setting is updated.
+The manual path still works for anyone signed in to npm, but it isn't
+the documented one.

@@ -8,8 +8,14 @@
  */
 import type { CanonicalBlock, InlineSpan } from './blocks.ts';
 import { spanText } from './blocks.ts';
-import { buildSegment, restyleListRequests, restyleRequests, restyleTableRequests } from './builder.ts';
-import { BLOCK_GAP_PT, BODY, CALLOUTS, TABLE_STYLE, calloutTitleFor, rgb, textStyleOf } from './styles.ts';
+import {
+  buildSegment,
+  restyleListRequests,
+  restyleRequests,
+  restyleTableRequests,
+  tableCellTextRequests,
+} from './builder.ts';
+import { BLOCK_GAP_PT, CALLOUTS, TABLE_STYLE, calloutTitleFor, rgb } from './styles.ts';
 import { resolveImageSource, stageImage, type LocalImageStager, type StagedImage } from './images.ts';
 import {
   buildMetaRequests,
@@ -24,9 +30,11 @@ import type { DocsClient, GDocDocument, GDocRequest, GDocStructuralElement } fro
 import { hasPendingSuggestions } from './gdoc.ts';
 import { serializeBlocks } from './serialize.ts';
 import { markdownToBlocks, splitFrontmatter, stripCommentsSection } from './markdown.ts';
-import { MONO_FONT, docToBlocks } from './reader.ts';
+import { docToBlocks } from './reader.ts';
 import { planRegions } from './regions.ts';
 import {
+  PAGELESS_TABLE_WIDTH_PT,
+  PAGE_WIDTH_PT,
   columnWidthRequests,
   planColumnWidths,
   planDocumentWidths,
@@ -80,6 +88,39 @@ function shrinkSeparatorRequests(tableStart: number): GDocRequest[] {
   ];
 }
 
+/**
+ * After an insertTable that absorbed the preceding paragraph's newline,
+ * that old newline sits right after the table as an empty paragraph
+ * carrying the absorbed block's style (DECISIONS §56). Delete it when a
+ * paragraph follows — the API allows that one, unlike the newline
+ * before a table. When a table follows instead, Docs needs it as the
+ * separator: neutralize its style and shrink it. Emitted FIRST in the
+ * table's fill batch — it sits past every cell, so cell indices hold.
+ */
+function leftoverNewlineRequests(doc: GDocDocument, table: GDocStructuralElement): GDocRequest[] {
+  const content = doc.body?.content ?? [];
+  const i = content.indexOf(table);
+  const leftover = content[i + 1];
+  const para = leftover?.paragraph;
+  const text = para?.elements?.map((e) => e.textRun?.content ?? '').join('');
+  if (!para || text !== '\n' || leftover.startIndex === undefined) return [];
+  const range = { startIndex: leftover.startIndex, endIndex: leftover.startIndex + 1 };
+  const next = content[i + 2];
+  if (next?.paragraph) return [{ deleteContentRange: { range } }];
+  if (!next?.table || next.startIndex === undefined) return [];
+  return [
+    ...(para.bullet ? [{ deleteParagraphBullets: { range } }] : []),
+    {
+      updateParagraphStyle: {
+        range,
+        paragraphStyle: { namedStyleType: 'NORMAL_TEXT', alignment: 'START' },
+        fields: 'namedStyleType,alignment',
+      },
+    },
+    ...shrinkSeparatorRequests(next.startIndex),
+  ];
+}
+
 function nthTable(doc: GDocDocument, n: number): GDocStructuralElement | null {
   let seen = 0;
   for (const el of doc.body?.content ?? []) {
@@ -105,6 +146,14 @@ interface ApplyOptions {
   tableWidths?: number[][];
   /** Staged images by markdown src. */
   images?: Map<string, StagedImage | null>;
+  /** Widest a table may span (paged vs pageless — widths.ts). */
+  tableBudgetPt?: number;
+  /**
+   * The character at insertAt-1 is the newline of a paragraph that
+   * precedes this region in the doc, so a leading table may absorb it
+   * instead of leaving a blank line above itself.
+   */
+  absorbLeadingNewline?: boolean;
 }
 
 /** Stage every image block's source: URLs fetched-to-measure; local
@@ -163,16 +212,16 @@ async function applyBlocksAt(
   let tableOrdinal = opts.tablesBefore;
   let widthIdx = 0;
   let afterTable = false;
-  // True when the character at cursor-1 is the trailing newline of a
-  // PLAIN paragraph THIS call just wrote — inserting a table there
-  // lets the auto-inserted newline terminate that paragraph instead of
-  // leaving a literal empty line above the table (issue #63; the API
-  // forbids deleting that newline after the fact). Plain paragraphs
-  // only: the leftover newline becomes the post-table separator and
-  // keeps the source paragraph's style — an empty NORMAL_TEXT
-  // paragraph is invisible to the reader, but an empty quote/heading/
-  // list paragraph would read back as a phantom block (RT-1 drift).
-  let absorbableNewline = false;
+  // True when the character at cursor-1 is a paragraph's trailing
+  // newline — one THIS call just wrote, or (absorbLeadingNewline) the
+  // paragraph before the region. Inserting a table there lets the
+  // auto-inserted newline terminate that paragraph instead of leaving
+  // a literal empty line above the table (issue #63; the API forbids
+  // deleting that newline after the fact). Any block kind: the old
+  // newline, left after the table in the absorbed block's style, is
+  // deleted on read-back (leftoverNewlineRequests) — §56 kept this to
+  // plain paragraphs only because the leftover used to stay.
+  let absorbableNewline = opts.absorbLeadingNewline ?? false;
   let pending: CanonicalBlock[] = [];
 
   const flush = async (): Promise<void> => {
@@ -189,10 +238,7 @@ async function applyBlocksAt(
     await client.batchUpdate(docId, segment.requests, revision);
     written += segment.requests.length;
     cursor += segment.insertedLength;
-    absorbableNewline =
-      segment.insertedLength > 0 &&
-      !(opts.omitTrailingNewline && flushedFinal) &&
-      pending[pending.length - 1]?.kind === 'paragraph';
+    absorbableNewline = segment.insertedLength > 0 && !(opts.omitTrailingNewline && flushedFinal);
     pending = [];
   };
 
@@ -203,7 +249,8 @@ async function applyBlocksAt(
       const stacked = afterTable; // table→table: the separator is mandatory
       const chrome = CALLOUTS[block.type] ?? CALLOUTS.info!;
       const revision0 = await revisionOf(client, docId);
-      const calloutInsertAt = absorbableNewline ? cursor - 1 : cursor;
+      const calloutAbsorbed = absorbableNewline;
+      const calloutInsertAt = calloutAbsorbed ? cursor - 1 : cursor;
       absorbableNewline = false;
       await client.batchUpdate(
         docId,
@@ -217,6 +264,15 @@ async function applyBlocksAt(
       const cellStart = tableEl?.table?.tableRows?.[0]?.tableCells?.[0]?.content?.[0]?.startIndex;
       if (cellStart === undefined || tableEl?.startIndex === undefined) {
         throw new Error('inserted callout table not found on read-back');
+      }
+      // Clear the absorbed newline first: it sits past the cell, so the
+      // cell indices read above stay valid.
+      if (calloutAbsorbed) {
+        const leftover = leftoverNewlineRequests(doc0, tableEl);
+        if (leftover.length > 0) {
+          await client.batchUpdate(docId, leftover, doc0.revisionId);
+          written += leftover.length;
+        }
       }
       // Title paragraph: bold, accent-colored (no emoji — the tint is
       // the type signal; DECISIONS §56). Default title = type name.
@@ -235,7 +291,7 @@ async function applyBlocksAt(
         images: opts.images,
         omitTrailingNewline: true,
       });
-      await client.batchUpdate(docId, segment.requests, doc0.revisionId);
+      await client.batchUpdate(docId, segment.requests, await revisionOf(client, docId));
       written += segment.requests.length;
       // Cell spacing bookends (beta feedback): 4pt above the first
       // paragraph and 4pt below the last, replacing the body default
@@ -324,7 +380,8 @@ async function applyBlocksAt(
     const tableStacked = afterTable;
     const rows = block.rows.length;
     const columns = block.rows[0]?.length ?? 1;
-    const tableInsertAt = absorbableNewline ? cursor - 1 : cursor;
+    const tableAbsorbed = absorbableNewline;
+    const tableInsertAt = tableAbsorbed ? cursor - 1 : cursor;
     absorbableNewline = false;
     const revision = await revisionOf(client, docId);
     await client.batchUpdate(
@@ -339,7 +396,8 @@ async function applyBlocksAt(
     const table = nthTable(doc, tableOrdinal);
     tableOrdinal++;
     if (!table?.table?.tableRows) throw new Error('inserted table not found on read-back');
-    const cellRequests: GDocRequest[] = [];
+    // Leftover newline cleanup goes first: it lies past every cell.
+    const cellRequests: GDocRequest[] = tableAbsorbed ? leftoverNewlineRequests(doc, table) : [];
     const cells: { index: number; spans: InlineSpan[]; col: number; row: number }[] = [];
     table.table.tableRows.forEach((row, r) => {
       row.tableCells?.forEach((cell, c) => {
@@ -351,7 +409,8 @@ async function applyBlocksAt(
       });
     });
     const planned = opts.tableWidths?.[widthIdx++];
-    const widths = planned && planned.length > 0 ? planned : planColumnWidths(block.rows);
+    const widths =
+      planned && planned.length > 0 ? planned : planColumnWidths(block.rows, opts.tableBudgetPt);
     // Reverse document order, with each cell's fill IMMEDIATELY
     // followed by its style requests: a cell's ranges are only valid
     // before earlier-position fills execute (SI-2 caught the phased
@@ -376,38 +435,10 @@ async function applyBlocksAt(
         },
       });
       // Lesson 4 / SI-2: explicit body look on cell text (not a bare
-      // reset — that clears to the named-style default, not Roboto).
-      // Header cells (row 0) get the reference chrome: bold, #333333.
-      cellRequests.push({
-        updateTextStyle: {
-          range: { startIndex: cell.index, endIndex: cell.index + text.length },
-          textStyle: {
-            ...textStyleOf(BODY),
-            foregroundColor: rgb(cell.row === 0 ? TABLE_STYLE.header.textColorHex : '000000'),
-            bold: cell.row === 0,
-          },
-          fields: 'bold,italic,strikethrough,link,weightedFontFamily,fontSize,foregroundColor',
-        },
-      });
-      let offset = cell.index;
-      for (const span of cell.spans) {
-        const fields: string[] = [];
-        const style: Record<string, unknown> = {};
-        if (span.bold) (style.bold = true), fields.push('bold');
-        if (span.italic) (style.italic = true), fields.push('italic');
-        if (span.code)
-          (style.weightedFontFamily = { fontFamily: MONO_FONT }), fields.push('weightedFontFamily');
-        if (fields.length > 0 && span.text.length > 0) {
-          cellRequests.push({
-            updateTextStyle: {
-              range: { startIndex: offset, endIndex: offset + span.text.length },
-              textStyle: style,
-              fields: fields.join(','),
-            },
-          });
-        }
-        offset += span.text.length;
-      }
+      // reset — that clears to the named-style default, not Roboto),
+      // then inline styles, links included. Shared with the restyle
+      // path so the two can't disagree about what a cell looks like.
+      cellRequests.push(...tableCellTextRequests(cell.spans, cell.index, cell.row));
     }
     // Table chrome (reference.docx "Table" style, issue #17). Cell-style
     // requests address cells by table position, not text index — safe
@@ -534,13 +565,16 @@ export async function createFromMarkdown(
     requestsSent += built.requests.length;
     contentStart += built.length;
   }
+  const tableBudgetPt = options?.pageless !== false ? PAGELESS_TABLE_WIDTH_PT : PAGE_WIDTH_PT;
   const tableWidths = planDocumentWidths(
     blocks.filter((b) => b.kind === 'table').map((b) => (b as { rows: InlineSpan[][][] }).rows),
+    tableBudgetPt,
   );
   const images = await stageImages(blocks, options?.baseDir ?? '', options?.imageStager);
   requestsSent += await applyBlocksAt(client, documentId, blocks, contentStart, {
     tablesBefore: 0,
     tableWidths,
+    tableBudgetPt,
     images,
   });
   return { documentId, requestsSent };
@@ -649,7 +683,16 @@ export async function updateFromMarkdown(
   // Pooling context is the whole markdown document: plan widths for all
   // md tables up front, then hand each region its slice (forward order).
   const mdTables = mdBlocks.filter((b) => b.kind === 'table');
-  const allWidths = planDocumentWidths(mdTables.map((b) => (b as { rows: InlineSpan[][][] }).rows));
+  // The mode is the doc's, not the push default: the user may have
+  // flipped it, and a paged doc's tables must still fit the page.
+  const tableBudgetPt =
+    doc.documentStyle?.documentFormat?.documentMode === 'PAGELESS'
+      ? PAGELESS_TABLE_WIDTH_PT
+      : PAGE_WIDTH_PT;
+  const allWidths = planDocumentWidths(
+    mdTables.map((b) => (b as { rows: InlineSpan[][][] }).rows),
+    tableBudgetPt,
+  );
   // Region blocks are references into mdBlocks, so widths map by identity.
   const widthByTable = new Map(mdTables.map((t, i) => [t, allWidths[i]!]));
   // Reverse region order: later edits never shift earlier indices.
@@ -684,6 +727,17 @@ export async function updateFromMarkdown(
           ? readBlocks[region.insertBeforeOld]!.startIndex
           : endIndex - 1;
     }
+    // The block just before the region, if it ends exactly where the
+    // region starts, offers its newline to a leading table. Tables and
+    // callouts end in a cell, not a newline; meta isn't in readBlocks,
+    // so its indices (rebuilt last, from the snapshot) never shift.
+    const precedingIdx = (region.oldEnd > region.oldStart ? region.oldStart : region.insertBeforeOld) - 1;
+    const preceding = precedingIdx >= 0 ? readBlocks[precedingIdx] : undefined;
+    const absorbLeadingNewline =
+      preceding !== undefined &&
+      preceding.endIndex === insertAt &&
+      preceding.block.kind !== 'table' &&
+      preceding.block.kind !== 'callout';
     const tablesBefore = readBlocks
       .slice(0, region.oldStart)
       .filter((r) => r.block.kind === 'table' || r.block.kind === 'callout').length;
@@ -694,8 +748,10 @@ export async function updateFromMarkdown(
     requestsSent += await applyBlocksAt(client, docId, region.blocks, insertAt, {
       tablesBefore,
       tableWidths: widths,
+      tableBudgetPt,
       images,
       omitTrailingNewline: touchesEnd,
+      absorbLeadingNewline,
     });
   }
 
