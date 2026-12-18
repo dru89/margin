@@ -169,8 +169,17 @@ function spansOf(
         // unit of text keeps indices honest on both sides.
         out.push({ text: '\uFFFC', image: { src: node.url, alt: node.alt ?? '' } });
         break;
+      case 'html':
+        // `<br>` is the only line break GFM allows inside a table cell;
+        // anywhere it appears it means a soft line break (§84).
+        if (/^<br\s*\/?>$/i.test(node.value.trim())) {
+          out.push({ ...inherit, text: '\u000b' });
+          break;
+        }
+        out.push({ ...inherit, text: node.value });
+        break;
       default:
-        // html, footnotes, etc.: flatten to their text if any.
+        // footnotes, etc.: flatten to their text if any.
         if ('value' in node && typeof node.value === 'string') {
           out.push({ ...inherit, text: node.value });
         }

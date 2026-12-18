@@ -26,6 +26,7 @@ import {
   parseDocMeta,
 } from './meta.ts';
 import { diffBlocks } from './differ.ts';
+import { planTablePatch, spliceRequests, textEdits } from './tablepatch.ts';
 import type { DocsClient, GDocDocument, GDocRequest, GDocStructuralElement } from './gdoc.ts';
 import { hasPendingSuggestions } from './gdoc.ts';
 import { serializeBlocks } from './serialize.ts';
@@ -199,6 +200,197 @@ function widthReconcileRequests(
     });
   });
   return requests;
+}
+
+/**
+ * Table chrome (reference.docx "Table" style, issue #17): borders and
+ * padding, header row shading, zebra banding, pinned header. Cell-style
+ * requests address cells by table position, not text index — safe after
+ * fills in the same batch. Shared by the fill and the in-place patch
+ * (§84), where inserted or reordered rows need the banding redone.
+ */
+export function tableChromeRequests(tableStartIndex: number, rowCount: number, columns: number): GDocRequest[] {
+  const tStart = { index: tableStartIndex };
+  const cellRequests: GDocRequest[] = [];
+  const borderSide = {
+    width: { magnitude: TABLE_STYLE.border.widthPt, unit: 'PT' },
+    dashStyle: 'SOLID',
+    color: rgb(TABLE_STYLE.border.colorHex),
+  };
+  const cellRange = (rowIndex: number, rowSpan: number) => ({
+    tableCellLocation: { tableStartLocation: tStart, rowIndex, columnIndex: 0 },
+    rowSpan,
+    columnSpan: columns,
+  });
+  // Whole table: borders + padding.
+  cellRequests.push({
+    updateTableCellStyle: {
+      tableRange: cellRange(0, rowCount),
+      tableCellStyle: {
+        borderTop: borderSide,
+        borderBottom: borderSide,
+        borderLeft: borderSide,
+        borderRight: borderSide,
+        paddingTop: { magnitude: TABLE_STYLE.padding.topPt, unit: 'PT' },
+        paddingBottom: { magnitude: TABLE_STYLE.padding.bottomPt, unit: 'PT' },
+        paddingLeft: { magnitude: TABLE_STYLE.padding.leftPt, unit: 'PT' },
+        paddingRight: { magnitude: TABLE_STYLE.padding.rightPt, unit: 'PT' },
+      },
+      fields:
+        'borderTop,borderBottom,borderLeft,borderRight,paddingTop,paddingBottom,paddingLeft,paddingRight',
+    },
+  });
+  // Header row: background, heavier bottom border, bottom-aligned.
+  cellRequests.push({
+    updateTableCellStyle: {
+      tableRange: cellRange(0, 1),
+      tableCellStyle: {
+        backgroundColor: rgb(TABLE_STYLE.header.backgroundHex),
+        borderBottom: {
+          width: { magnitude: TABLE_STYLE.header.bottomBorder.widthPt, unit: 'PT' },
+          dashStyle: 'SOLID',
+          color: rgb(TABLE_STYLE.header.bottomBorder.colorHex),
+        },
+        contentAlignment: 'BOTTOM',
+      },
+      fields: 'backgroundColor,borderBottom,contentAlignment',
+    },
+  });
+  // Zebra striping on body rows: first body row shaded, alternating.
+  for (let r = 1; r < rowCount; r++) {
+    cellRequests.push({
+      updateTableCellStyle: {
+        tableRange: cellRange(r, 1),
+        tableCellStyle: {
+          backgroundColor: (r - 1) % 2 === 0 ? rgb(TABLE_STYLE.bandHex) : rgb('FFFFFF'),
+        },
+        fields: 'backgroundColor',
+      },
+    });
+  }
+  // Headers repeat across page breaks.
+  cellRequests.push({
+    pinTableHeaderRows: { tableStartLocation: tStart, pinnedHeaderRowsCount: 1 },
+  });
+  return cellRequests;
+}
+
+/** A cell's text as the doc holds it, without the cell's final newline. */
+function docCellText(cell: { content?: GDocStructuralElement[] }): string {
+  let text = '';
+  for (const inner of cell.content ?? []) {
+    for (const el of inner.paragraph?.elements ?? []) {
+      // Inline objects and chips are one index unit with no textRun.
+      text += el.textRun?.content ?? '\uFFFC';
+    }
+  }
+  return text.endsWith('\n') ? text.slice(0, -1) : text;
+}
+
+/** The `ordinal`-th markdown-level table in the doc (callouts excluded). */
+async function locateTable(
+  client: DocsClient,
+  docId: string,
+  ordinal: number,
+): Promise<{ doc: GDocDocument; el: GDocStructuralElement } | null> {
+  const doc = await client.getDocument(docId);
+  const read = docToBlocks(doc, parseDocMeta(doc).consumedElements).filter((r) => r.block.kind === 'table');
+  const start = read[ordinal]?.startIndex;
+  const el = (doc.body?.content ?? []).find((e) => e.table && e.startIndex === start);
+  return el ? { doc, el } : null;
+}
+
+/**
+ * Patch a table in place to match `rows` (issue #26, DECISIONS §84):
+ * delete and insert only the rows/columns that went away or are new,
+ * then edit each cell's text with the anchor-preserving splice, then
+ * restyle. Comments anchored in untouched cells, and in untouched words
+ * of edited cells, survive. Returns the write requests sent.
+ */
+async function patchTable(
+  client: DocsClient,
+  docId: string,
+  ordinal: number,
+  rows: InlineSpan[][][],
+): Promise<number> {
+  let found = await locateTable(client, docId, ordinal);
+  if (!found || found.el.startIndex === undefined) throw new Error(`table ${ordinal} not found for patching`);
+  const tableStart = found.el.startIndex;
+  const at = (rowIndex: number, columnIndex: number) => ({
+    tableStartLocation: { index: tableStart },
+    rowIndex,
+    columnIndex,
+  });
+  const oldCells = (found.el.table?.tableRows ?? []).map((r) => (r.tableCells ?? []).map(docCellText));
+  const newCells = rows.map((r) => r.map((c) => spanText(c)));
+  const plan = planTablePatch(oldCells, newCells);
+  let written = 0;
+
+  // 1. Shape: deletes from the end, then inserts in new order, so each
+  //    insert's reference row/column already matches the new table.
+  const shape: GDocRequest[] = [
+    ...[...plan.deleteCols].sort((a, b) => b - a).map((c) => ({ deleteTableColumn: { tableCellLocation: at(0, c) } })),
+    ...[...plan.deleteRows].sort((a, b) => b - a).map((r) => ({ deleteTableRow: { tableCellLocation: at(r, 0) } })),
+    ...[...plan.insertRows].sort((a, b) => a - b).map((r) => ({
+      insertTableRow: { tableCellLocation: at(r - 1, 0), insertBelow: true },
+    })),
+    ...[...plan.insertCols].sort((a, b) => a - b).map((c) => ({
+      insertTableColumn: c === 0
+        ? { tableCellLocation: at(0, 0), insertRight: false }
+        : { tableCellLocation: at(0, c - 1), insertRight: true },
+    })),
+  ];
+  if (shape.length > 0) {
+    await client.batchUpdate(docId, shape, found.doc.revisionId);
+    written += shape.length;
+    found = await locateTable(client, docId, ordinal);
+    if (!found) throw new Error(`table ${ordinal} lost while patching its shape`);
+  }
+
+  // 2. Text: per-cell word diffs as splices, all in reverse document order.
+  const cellsNow = found.el.table?.tableRows ?? [];
+  const text: { start: number; reqs: GDocRequest[] }[] = [];
+  cellsNow.forEach((row, r) =>
+    (row.tableCells ?? []).forEach((cell, c) => {
+      const start = cell.content?.[0]?.startIndex;
+      const target = newCells[r]?.[c];
+      if (start === undefined || target === undefined) return;
+      const edits = textEdits(docCellText(cell), target);
+      const reqs = [...edits].reverse().flatMap((e) => spliceRequests(start + e.at, e));
+      if (reqs.length > 0) text.push({ start, reqs });
+    }),
+  );
+  if (text.length > 0) {
+    const reqs = text.sort((a, b) => b.start - a.start).flatMap((t) => t.reqs);
+    await client.batchUpdate(docId, reqs, found.doc.revisionId);
+    written += reqs.length;
+    found = await locateTable(client, docId, ordinal);
+    if (!found) throw new Error(`table ${ordinal} lost while patching its text`);
+  }
+
+  // 3. Styles from the markdown, every cell (style-only: anchors are
+  //    unaffected), paragraph style before text style (SI-2), then chrome.
+  const style: GDocRequest[] = [];
+  (found.el.table?.tableRows ?? []).forEach((row, r) =>
+    (row.tableCells ?? []).forEach((cell, c) => {
+      const start = cell.content?.[0]?.startIndex;
+      const end = cell.content?.[cell.content.length - 1]?.endIndex;
+      const spans = rows[r]?.[c];
+      if (start === undefined || end === undefined || !spans) return;
+      style.push({
+        updateParagraphStyle: {
+          range: { startIndex: start, endIndex: end },
+          paragraphStyle: { namedStyleType: 'NORMAL_TEXT', alignment: shouldCenterColumn(rows, c) ? 'CENTER' : 'START' },
+          fields: 'namedStyleType,alignment',
+        },
+      });
+      style.push(...tableCellTextRequests(spans, start, r));
+    }),
+  );
+  style.push(...tableChromeRequests(tableStart, rows.length, rows[0]?.length ?? 1));
+  await client.batchUpdate(docId, style, found.doc.revisionId);
+  written += style.length;
+  return written;
 }
 
 function nthTable(doc: GDocDocument, n: number): GDocStructuralElement | null {
@@ -524,68 +716,9 @@ async function applyBlocksAt(
     // requests address cells by table position, not text index — safe
     // after fills in the same batch.
     if (table.startIndex !== undefined) {
-      const tStart = { index: table.startIndex };
-      const columns = block.rows[0]?.length ?? 1;
-      const borderSide = {
-        width: { magnitude: TABLE_STYLE.border.widthPt, unit: 'PT' },
-        dashStyle: 'SOLID',
-        color: rgb(TABLE_STYLE.border.colorHex),
-      };
-      const cellRange = (rowIndex: number, rowSpan: number) => ({
-        tableCellLocation: { tableStartLocation: tStart, rowIndex, columnIndex: 0 },
-        rowSpan,
-        columnSpan: columns,
-      });
-      // Whole table: borders + padding.
-      cellRequests.push({
-        updateTableCellStyle: {
-          tableRange: cellRange(0, block.rows.length),
-          tableCellStyle: {
-            borderTop: borderSide,
-            borderBottom: borderSide,
-            borderLeft: borderSide,
-            borderRight: borderSide,
-            paddingTop: { magnitude: TABLE_STYLE.padding.topPt, unit: 'PT' },
-            paddingBottom: { magnitude: TABLE_STYLE.padding.bottomPt, unit: 'PT' },
-            paddingLeft: { magnitude: TABLE_STYLE.padding.leftPt, unit: 'PT' },
-            paddingRight: { magnitude: TABLE_STYLE.padding.rightPt, unit: 'PT' },
-          },
-          fields:
-            'borderTop,borderBottom,borderLeft,borderRight,paddingTop,paddingBottom,paddingLeft,paddingRight',
-        },
-      });
-      // Header row: background, heavier bottom border, bottom-aligned.
-      cellRequests.push({
-        updateTableCellStyle: {
-          tableRange: cellRange(0, 1),
-          tableCellStyle: {
-            backgroundColor: rgb(TABLE_STYLE.header.backgroundHex),
-            borderBottom: {
-              width: { magnitude: TABLE_STYLE.header.bottomBorder.widthPt, unit: 'PT' },
-              dashStyle: 'SOLID',
-              color: rgb(TABLE_STYLE.header.bottomBorder.colorHex),
-            },
-            contentAlignment: 'BOTTOM',
-          },
-          fields: 'backgroundColor,borderBottom,contentAlignment',
-        },
-      });
-      // Zebra striping on body rows: first body row shaded, alternating.
-      for (let r = 1; r < block.rows.length; r++) {
-        cellRequests.push({
-          updateTableCellStyle: {
-            tableRange: cellRange(r, 1),
-            tableCellStyle: {
-              backgroundColor: (r - 1) % 2 === 0 ? rgb(TABLE_STYLE.bandHex) : rgb('FFFFFF'),
-            },
-            fields: 'backgroundColor',
-          },
-        });
-      }
-      // Headers repeat across page breaks.
-      cellRequests.push({
-        pinTableHeaderRows: { tableStartLocation: tStart, pinnedHeaderRowsCount: 1 },
-      });
+      cellRequests.push(
+        ...tableChromeRequests(table.startIndex, block.rows.length, block.rows[0]?.length ?? 1),
+      );
       // Reference column sizing (doc-tools conventions.md @ ad145b3).
       cellRequests.push(...columnWidthRequests(table.startIndex, widths));
       if (tableStacked) cellRequests.push(...shrinkSeparatorRequests(table.startIndex));
@@ -662,6 +795,8 @@ export async function createFromMarkdown(
 
 export interface UpdatePlan {
   regions: number;
+  /** Tables patched in place rather than rebuilt (§84). */
+  tablePatches?: number;
   /** Styling-only blocks patched in place (comments untouched). */
   restyles?: number;
   requestsSent: number;
@@ -902,6 +1037,24 @@ export async function updateFromMarkdown(
       requestsSent += requests.length;
     }
   }
+  // Changed tables last but one, each against a fresh read: they were
+  // kept out of the regions and are patched in place (§84). After the
+  // regions and meta, the doc's tables line up with the markdown's.
+  const mdTableOrdinal = (newIndex: number) =>
+    mdBlocks.slice(0, newIndex).filter((b) => b.kind === 'table').length;
+  const tablePatches = ops.filter(
+    (op): op is Extract<typeof op, { op: 'modify' }> =>
+      op.op === 'modify' && op.oldBlock.kind === 'table' && op.newBlock.kind === 'table',
+  );
+  for (const op of tablePatches) {
+    requestsSent += await patchTable(
+      client,
+      docId,
+      mdTableOrdinal(op.newIndex),
+      (op.newBlock as { rows: InlineSpan[][][] }).rows,
+    );
+  }
+
   // Widths last, against a fresh read: tables the regions didn't rebuild
   // still carry whatever layout they had (§81).
   const settled = await client.getDocument(docId);
@@ -914,5 +1067,10 @@ export async function updateFromMarkdown(
     await client.batchUpdate(docId, widthFixes, settled.revisionId);
     requestsSent += widthFixes.length;
   }
-  return { regions: regions.length + (metaChanged ? 1 : 0), restyles: restyles.length, requestsSent };
+  return {
+    regions: regions.length + (metaChanged ? 1 : 0),
+    restyles: restyles.length,
+    ...(tablePatches.length > 0 ? { tablePatches: tablePatches.length } : {}),
+    requestsSent,
+  };
 }

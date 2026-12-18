@@ -57,3 +57,16 @@ describe('serializer — round-trip property (fetch path)', () => {
     roundTrips(markdownToBlocks(corpus));
   });
 });
+
+describe('line breaks inside table cells (§84)', () => {
+  it('<br> parses to a soft break and serializes back to <br>', async () => {
+    const { mdToCanonical } = await import('../src/sync.ts');
+    const md = '| A | B |\n| --- | --- |\n| x | first<br>second **b**<br/>third |\n';
+    const blocks = mdToCanonical(md);
+    const cell = (blocks[0] as { rows: { text: string }[][][] }).rows[1]![1]!;
+    expect(cell.map((s) => s.text).join('')).toBe('first\u000bsecond b\u000bthird');
+    expect(serializeBlocks(blocks).trim()).toBe(
+      '| A | B |\n| --- | --- |\n| x | first<br>second **b**<br>third |',
+    );
+  });
+});

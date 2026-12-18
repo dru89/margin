@@ -82,11 +82,23 @@ export function diffBlocks(oldBlocks: CanonicalBlock[], newBlocks: CanonicalBloc
   while (i < n) raw.push({ op: 'delete', oldIndex: i, block: oldBlocks[i++]! });
   while (j < m) raw.push({ op: 'insert', newIndex: j, block: newBlocks[j++]! });
 
+  // Tables pair across a whole run of changes, not just adjacent ones:
+  // a changed table next to a changed paragraph would otherwise read as
+  // delete + insert and be rebuilt, orphaning every comment in it. The
+  // k-th deleted table in a run pairs with the k-th inserted one, and the
+  // run is reordered around each pair so old/new order still holds
+  // (§84). Table modifies are patched in place, never rebuilt.
+  const paired = pairTablesInRuns(raw);
+
   // Fuse delete+insert of the same kind (and heading level) into modify.
   const ops: DiffOp[] = [];
-  for (let k = 0; k < raw.length; k++) {
-    const a = raw[k]!;
-    const b = raw[k + 1];
+  for (let k = 0; k < paired.length; k++) {
+    const a = paired[k]!;
+    if (a.op === 'modify') {
+      ops.push(a);
+      continue;
+    }
+    const b = paired[k + 1];
     if (
       a.op === 'delete' &&
       b?.op === 'insert' &&
@@ -109,4 +121,39 @@ export function diffBlocks(oldBlocks: CanonicalBlock[], newBlocks: CanonicalBloc
     }
     return op;
   });
+}
+
+/** See diffBlocks: pair deleted and inserted tables within each run of changes. */
+function pairTablesInRuns(raw: DiffOp[]): DiffOp[] {
+  const out: DiffOp[] = [];
+  let k = 0;
+  while (k < raw.length) {
+    if (raw[k]!.op === 'keep') {
+      out.push(raw[k++]!);
+      continue;
+    }
+    const run: DiffOp[] = [];
+    while (k < raw.length && raw[k]!.op !== 'keep') run.push(raw[k++]!);
+    out.push(...pairRun(run));
+  }
+  return out;
+}
+
+function pairRun(run: DiffOp[]): DiffOp[] {
+  const del = run.find((op) => op.op === 'delete' && op.block.kind === 'table');
+  const ins = run.find((op) => op.op === 'insert' && op.block.kind === 'table');
+  if (!del || !ins || del.op !== 'delete' || ins.op !== 'insert') return run;
+  const before = run.filter(
+    (op) =>
+      (op.op === 'delete' && op.oldIndex < del.oldIndex) || (op.op === 'insert' && op.newIndex < ins.newIndex),
+  );
+  const after = run.filter(
+    (op) =>
+      (op.op === 'delete' && op.oldIndex > del.oldIndex) || (op.op === 'insert' && op.newIndex > ins.newIndex),
+  );
+  return [
+    ...before,
+    { op: 'modify', oldIndex: del.oldIndex, newIndex: ins.newIndex, oldBlock: del.block, newBlock: ins.block },
+    ...pairRun(after),
+  ];
 }

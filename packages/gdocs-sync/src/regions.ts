@@ -31,7 +31,10 @@ export function planRegions(ops: DiffOp[]): RebuildRegion[] {
   };
 
   for (const op of ops) {
-    if (op.op === 'keep' || op.op === 'restyle') {
+    // Table → table modifies are patched in place (§84), so for region
+    // purposes they're keeps too.
+    const tablePatch = op.op === 'modify' && op.oldBlock.kind === 'table' && op.newBlock.kind === 'table';
+    if (op.op === 'keep' || op.op === 'restyle' || tablePatch) {
       // Restyles patch in place (no rebuild) — handled separately by
       // the orchestrator; for region purposes they're keeps.
       flush();

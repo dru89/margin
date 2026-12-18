@@ -37,7 +37,7 @@ credentials).
       is identity-equal; UREAD-5 hygiene, checkbox round-trip
       (`src/serialize.ts`)
 - [x] UTAB-1..9 — tab reconciliation planner (`src/tabs.ts`)
-- [x] UWIDTH-1..8, legacy repair (§81), edits above tables (§82) — **reference** column-sizing algorithm (percentile,
+- [x] UWIDTH-1..8, legacy repair (§81), edits above tables (§82), in-place table patches (§84) — **reference** column-sizing algorithm (percentile,
       wrap tier, word floor, prefix pooling, floor-aware fit + pageless budget (§78), SI-4
       centering) (`src/widths.ts`)
 - [x] Reference styles from reference.docx (`src/styles.ts`): Roboto
