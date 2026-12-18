@@ -14,7 +14,17 @@ import type { CanonicalBlock, InlineSpan, ListItem } from './blocks.ts';
 function escapeText(text: string): string {
   // Minimal, round-trip-safe escaping: markers that would change the
   // parse when they lead a line, and inline markers mid-text.
-  return text.replace(/([\\`*_[\]])/g, '\\$1');
+  // A literal `==` is written `\==` so it can't read back as a
+  // highlight delimiter (§86).
+  // Only a pair that could act as a delimiter needs it: `a == b` and
+  // `===` can't, so they stay readable. A span edge counts as a
+  // non-space (unknown neighbour), which errs toward escaping.
+  return text.replace(/([\\`*_[\]])/g, '\\$1').replace(/(?<!=)==(?!=)/g, (m, off: number, str: string) => {
+    const prev = str[off - 1];
+    const next = str[off + 2];
+    const touches = (c: string | undefined) => c === undefined || /\S/.test(c);
+    return touches(prev) || touches(next) ? '\\==' : m;
+  });
 }
 
 function serializeSpan(span: InlineSpan): string {
@@ -33,10 +43,34 @@ function serializeSpan(span: InlineSpan): string {
   return lead + out + trail;
 }
 
+/**
+ * Spans → inline markdown. Consecutive highlighted spans share one pair
+ * of `==` (outermost, so a highlight can wrap bold, italic and links),
+ * with whitespace pushed outside the markers (§86).
+ */
+function inlineMarkdown(spans: InlineSpan[]): string {
+  let out = '';
+  for (let i = 0; i < spans.length; ) {
+    if (!spans[i]!.highlight) {
+      out += serializeSpan(spans[i++]!);
+      continue;
+    }
+    let j = i;
+    while (j < spans.length && spans[j]!.highlight) j++;
+    const inner = spans.slice(i, j).map((sp) => serializeSpan({ ...sp, highlight: undefined })).join('');
+    const lead = /^\s*/.exec(inner)![0];
+    const trail = /\s*$/.exec(inner.slice(lead.length))![0];
+    const core = inner.slice(lead.length, inner.length - trail.length);
+    out += core === '' ? inner : `${lead}==${core}==${trail}`;
+    i = j;
+  }
+  return out;
+}
+
 export function serializeSpans(spans: InlineSpan[]): string {
   // Vertical tabs (in-paragraph line breaks) serialize as markdown
   // hard breaks: two trailing spaces before the newline.
-  return spans.map(serializeSpan).join('').replace(/\u000b/g, '  \n');
+  return inlineMarkdown(spans).replace(/\u000b/g, '  \n');
 }
 
 function serializeListItem(item: ListItem, ordinal: number): string {
@@ -63,7 +97,7 @@ function serializeTable(rows: InlineSpan[][][]): string {
   // A table row is one line: soft line breaks inside a cell go out as
   // `<br>`, which the parser reads back as the same break (§84).
   const cell = (spans: InlineSpan[]): string =>
-    spans.map(serializeSpan).join('').replace(/\u000b/g, '<br>').trim().replace(/\|/g, '\\|').replace(/\n/g, ' ');
+    inlineMarkdown(spans).replace(/\u000b/g, '<br>').trim().replace(/\|/g, '\\|').replace(/\n/g, ' ');
   const header = rows[0] ?? [];
   const cols = Math.max(1, ...rows.map((r) => r.length));
   const line = (cells: InlineSpan[][]): string =>

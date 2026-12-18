@@ -41,6 +41,7 @@ import {
   spacingStyle,
   textStyleOf,
   LINK_COLOR_HEX,
+  HIGHLIGHT_HEX,
 } from './styles.ts';
 
 const QUOTE_INDENT = { magnitude: 36, unit: 'PT' };
@@ -161,7 +162,7 @@ export function restyleRequests(block: CanonicalBlock, startIndex: number): GDoc
       updateTextStyle: {
         range: { startIndex, endIndex: startIndex + textLen },
         textStyle: { ...textStyleOf(BODY), foregroundColor: rgb('000000') },
-        fields: 'bold,italic,strikethrough,link,weightedFontFamily,fontSize,foregroundColor',
+        fields: 'bold,italic,strikethrough,link,weightedFontFamily,fontSize,foregroundColor,backgroundColor',
       },
     },
   ];
@@ -192,6 +193,7 @@ export function restyleRequests(block: CanonicalBlock, startIndex: number): GDoc
       style.underline = true;
       fields.push('link', 'foregroundColor', 'underline');
     }
+    if (span.highlight) (style.backgroundColor = rgb(HIGHLIGHT_HEX)), fields.push('backgroundColor');
     if (fields.length === 0) continue;
     requests.push({
       updateTextStyle: {
@@ -240,6 +242,7 @@ function spanStyleRequests(
       style.underline = true;
       fields.push('link', 'foregroundColor', 'underline');
     }
+    if (span.highlight) (style.backgroundColor = rgb(HIGHLIGHT_HEX)), fields.push('backgroundColor');
     if (fields.length > 0 && end > at) {
       requests.push({
         updateTextStyle: {
@@ -256,7 +259,7 @@ function spanStyleRequests(
 
 const BODY_RESET = {
   style: { ...textStyleOf(BODY), foregroundColor: rgb('000000') } as Record<string, unknown>,
-  fields: 'bold,italic,strikethrough,link,weightedFontFamily,fontSize,foregroundColor',
+  fields: 'bold,italic,strikethrough,link,weightedFontFamily,fontSize,foregroundColor,backgroundColor',
 };
 
 /** Restyle a list in place: per-item span styles over item doc ranges (issue #21). */
@@ -634,7 +637,7 @@ export function buildSegment(
       updateTextStyle: {
         range: { startIndex: insertAt, endIndex: correctedTotalEnd },
         textStyle: { ...textStyleOf(BODY), foregroundColor: rgb('000000') },
-        fields: 'bold,italic,strikethrough,link,weightedFontFamily,fontSize,foregroundColor',
+        fields: 'bold,italic,strikethrough,link,weightedFontFamily,fontSize,foregroundColor,backgroundColor',
       },
     });
   }
@@ -711,6 +714,7 @@ export function buildSegment(
         style.underline = true;
         fields.push('link', 'foregroundColor', 'underline');
       }
+      if (span.highlight) (style.backgroundColor = rgb(HIGHLIGHT_HEX)), fields.push('backgroundColor');
       if (fields.length === 0) continue;
       textStyles.push({
         updateTextStyle: {

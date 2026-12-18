@@ -20,10 +20,10 @@ export type DiffOp =
   | { op: 'restyle'; oldIndex: number; newIndex: number; block: CanonicalBlock };
 
 /** Normalized span signature: adjacent same-format spans merge first. */
-function spanSignature(spans: { text: string; bold?: boolean; italic?: boolean; strike?: boolean; code?: boolean; link?: string }[]): string {
+function spanSignature(spans: { text: string; bold?: boolean; italic?: boolean; strike?: boolean; code?: boolean; link?: string; highlight?: boolean }[]): string {
   const merged: { text: string; key: string }[] = [];
   for (const s of spans) {
-    const key = `${+!!s.bold}${+!!s.italic}${+!!s.strike}${+!!s.code}|${s.link ?? ''}`;
+    const key = `${+!!s.bold}${+!!s.italic}${+!!s.strike}${+!!s.code}${+!!s.highlight}|${s.link ?? ''}`;
     const prev = merged[merged.length - 1];
     if (prev && prev.key === key) prev.text += s.text;
     else merged.push({ text: s.text, key });

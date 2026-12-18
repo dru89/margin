@@ -201,7 +201,7 @@ function listItems(list: List, depth: number): ListItem[] {
       depth,
       ordered: !!list.ordered,
       checked: item.checked ?? undefined,
-      spans: spansOf(paragraphs),
+      spans: blockSpans(paragraphs),
     });
     for (const sub of nested) items.push(...listItems(sub, depth + 1));
   }
@@ -214,13 +214,99 @@ function nodesToBlocks(nodes: RootContent[]): CanonicalBlock[] {
   return convertNodes(nodes);
 }
 
+/**
+ * `\=` is a markdown escape for a literal `=`, but the parser consumes
+ * the backslash, and a literal `==` would then read as a highlight
+ * delimiter. Escaped equals signs are swapped for a private-use
+ * character before parsing and restored after (§86): `=` in text, `\=`
+ * in code, where backslashes are literal.
+ */
+const ESCAPED_EQ = '\uE000';
+
 /** Parse markdown (frontmatter and gpush section already handled by caller). */
 export function markdownToBlocks(body: string): CanonicalBlock[] {
-  const tree: Root = fromMarkdown(body, {
+  const tree: Root = fromMarkdown(body.replace(/\\=/g, ESCAPED_EQ), {
     extensions: [gfm()],
     mdastExtensions: [gfmFromMarkdown()],
   });
-  return convertNodes(tree.children as RootContent[]);
+  const blocks = convertNodes(tree.children as RootContent[]);
+  restoreEscapedEquals(blocks, false);
+  return blocks;
+}
+
+function restoreEscapedEquals(value: unknown, inCode: boolean): void {
+  if (Array.isArray(value)) {
+    for (const v of value) restoreEscapedEquals(v, inCode);
+    return;
+  }
+  if (!value || typeof value !== 'object') return;
+  const obj = value as Record<string, unknown>;
+  const code = inCode || obj.kind === 'code' || obj.code === true;
+  for (const [k, v] of Object.entries(obj)) {
+    if (typeof v === 'string' && v.includes(ESCAPED_EQ)) {
+      obj[k] = v.split(ESCAPED_EQ).join(code && k === 'text' ? '\\=' : '=');
+    } else if (v && typeof v === 'object') {
+      restoreEscapedEquals(v, code && obj.kind === 'code');
+    }
+  }
+}
+
+/**
+ * `==text==` highlights (§86). Not GFM, so found after parsing, across
+ * a block's spans: a highlight can wrap bold, italic and links. A `==`
+ * counts only as exactly two equals signs (`===` never does), outside
+ * inline code; an opener needs a non-space after it, a closer a non-space
+ * before it, so `a == b` stays text. Unpaired delimiters stay literal.
+ */
+export function applyHighlights(spans: InlineSpan[]): InlineSpan[] {
+  const chars: { ch: string; si: number; eligible: boolean }[] = [];
+  spans.forEach((sp, si) => {
+    for (const ch of sp.text) {
+      for (let u = 0; u < ch.length; u++) chars.push({ ch: ch[u]!, si, eligible: !sp.code && !sp.image && !sp.chip });
+    }
+  });
+  const at = (i: number) => chars[i]?.ch ?? '';
+  const isDelim = (i: number) =>
+    at(i) === '=' && at(i + 1) === '=' && at(i - 1) !== '=' && at(i + 2) !== '=' &&
+    chars[i]!.eligible && chars[i + 1]!.eligible;
+  const pairs: [number, number][] = [];
+  let open = -1;
+  for (let i = 0; i < chars.length - 1; i++) {
+    if (!isDelim(i)) continue;
+    if (open < 0) {
+      if (at(i + 2) !== '' && !/\s/.test(at(i + 2))) open = i;
+    } else if (!/\s/.test(at(i - 1)) && i > open + 2) {
+      pairs.push([open, i]);
+      open = -1;
+    }
+    i++; // a delimiter is two characters
+  }
+  if (pairs.length === 0) return spans;
+  const removed = new Set<number>();
+  const lit = new Set<number>();
+  for (const [o, c] of pairs) {
+    removed.add(o).add(o + 1).add(c).add(c + 1);
+    for (let i = o + 2; i < c; i++) lit.add(i);
+  }
+  const out: InlineSpan[] = [];
+  chars.forEach((c, i) => {
+    if (removed.has(i)) return;
+    const highlight = lit.has(i);
+    const prev = out[out.length - 1];
+    if (prev && (prev as { _si?: number })._si === c.si && !!prev.highlight === highlight) {
+      prev.text += c.ch;
+    } else {
+      const span: InlineSpan & { _si?: number } = { ...spans[c.si]!, text: c.ch, _si: c.si };
+      if (highlight) span.highlight = true;
+      out.push(span);
+    }
+  });
+  return out.map(({ _si: _, ...span }: InlineSpan & { _si?: number }) => span);
+}
+
+/** A block's spans: inline conversion, then highlights (§86). */
+function blockSpans(nodes: PhrasingContent[], soft: 'space' | 'lines' = 'space'): InlineSpan[] {
+  return applyHighlights(spansOf(nodes, {}, soft));
 }
 
 function convertNodes(nodes: RootContent[]): CanonicalBlock[] {
@@ -228,7 +314,7 @@ function convertNodes(nodes: RootContent[]): CanonicalBlock[] {
   for (const node of nodes) {
     switch (node.type) {
       case 'heading':
-        blocks.push({ kind: 'heading', level: node.depth, spans: spansOf(node.children) });
+        blocks.push({ kind: 'heading', level: node.depth, spans: blockSpans(node.children) });
         break;
       case 'paragraph': {
         // Figure / inline / empty-alt trichotomy (lesson 8, UIMG-2).
@@ -242,7 +328,7 @@ function convertNodes(nodes: RootContent[]): CanonicalBlock[] {
             figure: (img.alt ?? '') !== '',
           });
         } else {
-          blocks.push({ kind: 'paragraph', spans: spansOf(kids) });
+          blocks.push({ kind: 'paragraph', spans: blockSpans(kids) });
         }
         break;
       }
@@ -255,7 +341,7 @@ function convertNodes(nodes: RootContent[]): CanonicalBlock[] {
       case 'table':
         blocks.push({
           kind: 'table',
-          rows: node.children.map((row) => row.children.map((cell: TableCell) => spansOf(cell.children))),
+          rows: node.children.map((row) => row.children.map((cell: TableCell) => blockSpans(cell.children))),
         });
         break;
       case 'blockquote': {
@@ -268,7 +354,7 @@ function convertNodes(nodes: RootContent[]): CanonicalBlock[] {
         for (const child of node.children) {
           if (child.type === 'paragraph') {
             if (spans.length > 0) spans.push({ text: '\n' });
-            spans.push(...spansOf(child.children, {}, 'lines'));
+            spans.push(...blockSpans(child.children, 'lines'));
           }
         }
         blocks.push({ kind: 'blockquote', spans });
@@ -294,7 +380,7 @@ function convertNodes(nodes: RootContent[]): CanonicalBlock[] {
 function calloutFrom(node: import('mdast').Blockquote): CanonicalBlock | null {
   const first = node.children[0];
   if (first?.type !== 'paragraph') return null;
-  const spans = spansOf(first.children, {}, 'lines');
+  const spans = blockSpans(first.children, 'lines');
   const firstText = spans[0]?.text ?? '';
   const m = /^\[!([A-Za-z-]+)\]([^\n\u000b]*)([\n\u000b]?)/.exec(firstText);
   if (!m) return null;
