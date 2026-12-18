@@ -2261,3 +2261,41 @@ is cleared. Their bold, italics and text color in a touched block were
 already reset to the markdown, so this is consistent. Untouched blocks
 keep everything, and other background colors are never read as
 highlights.
+
+## 87. Paragraph breaks in table cells; list continuation and nesting indents
+
+**Cells.** GFM cells hold only inline content, and `<br>` is the one
+break markdown has there. Drew's rule: a run of 2n `<br>` is n paragraph
+breaks, and 2n+1 is n paragraph breaks followed by a line break. A
+single `<br>` stays a line break (Shift+Enter, §84), and `<br><br>` is a
+paragraph break (Enter). `<br><br>` also renders as a gap in markdown
+previewers, so the markdown and the doc look alike. Paragraphs after the
+first in a cell get 6pt above them, Drew's call over a full blank line;
+our cell paragraphs otherwise have no spacing, so a bare paragraph break
+would look like a line break. Outside tables, `<br><br>` stays two line
+breaks.
+
+Paragraph breaks are always plain characters on both sides. Docs reads
+a paragraph mark back unstyled, so one carrying bold from `**a<br><br>b**`
+would differ from the doc forever and restyle the cell on every push.
+
+The reader used to drop paragraph breaks inside a cell, gluing the
+paragraphs' text together ("First.Second."). That was data loss on
+fetch, and a push of the fetched markdown wrote the glued text into the
+doc. Cell paragraphs now read back as `<br><br>`. A paragraph break
+someone makes in Docs survives: the cell patch's diff (§84) sees the
+same character on both sides, so an edit elsewhere in the cell leaves
+it alone. Column widths count a cell's longest line, not its whole text.
+
+**Lists.** Lines after a hard break in a list item are indented to the
+item's content column. Unindented, they were valid lazy continuations,
+but they read badly. Nested items are now indented to their parent's
+content column instead of two spaces per level: three under `1.`, four
+under `10.`. With two, a bullet nested under a numbered item parsed as a
+new top-level list, so a fetch-then-push split one nested list into
+three. That was a pre-existing bug, found while testing the indent.
+
+Not changed: a bullet nested under a numbered item reads back numbered,
+because a Docs list has one numbering preset for all its levels. Mixed
+bullet and number nesting needs custom list properties, which would be
+its own change.

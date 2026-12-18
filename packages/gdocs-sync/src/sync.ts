@@ -15,7 +15,7 @@ import {
   restyleTableRequests,
   tableCellTextRequests,
 } from './builder.ts';
-import { BLOCK_GAP_PT, CALLOUTS, TABLE_STYLE, calloutTitleFor, rgb } from './styles.ts';
+import { BLOCK_GAP_PT, CALLOUTS, CELL_PARAGRAPH_GAP_PT, TABLE_STYLE, calloutTitleFor, rgb } from './styles.ts';
 import { resolveImageSource, stageImage, type LocalImageStager, type StagedImage } from './images.ts';
 import {
   buildMetaRequests,
@@ -384,6 +384,7 @@ async function patchTable(
           fields: 'namedStyleType,alignment',
         },
       });
+      style.push(...cellParagraphSpacing(start, spanText(spans)));
       style.push(...tableCellTextRequests(spans, start, r));
     }),
   );
@@ -435,6 +436,27 @@ function prosePlan(
   const newText = spanText(spans);
   if (oldBlock.kind === 'blockquote' && oldText.split('\n').length !== newText.split('\n').length) return null;
   return { start: read.startIndex, edits: textEdits(oldText, newText) };
+}
+
+/**
+ * 6pt above each paragraph after the first in a cell (§87): a `<br><br>`
+ * paragraph break should read as one, not as a bare line break. `start`
+ * is the cell's first index, `text` its content (paragraphs joined by
+ * '\n'). Run after any namedStyleType change, which resets spacing.
+ */
+function cellParagraphSpacing(start: number, text: string): GDocRequest[] {
+  const out: GDocRequest[] = [];
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== '\n') continue;
+    out.push({
+      updateParagraphStyle: {
+        range: { startIndex: start + i + 1, endIndex: start + i + 2 },
+        paragraphStyle: { spaceAbove: { magnitude: CELL_PARAGRAPH_GAP_PT, unit: 'PT' } },
+        fields: 'spaceAbove',
+      },
+    });
+  }
+  return out;
 }
 
 function nthTable(doc: GDocDocument, n: number): GDocStructuralElement | null {
@@ -750,6 +772,7 @@ async function applyBlocksAt(
           fields: 'namedStyleType,alignment',
         },
       });
+      cellRequests.push(...cellParagraphSpacing(cell.index, text));
       // Lesson 4 / SI-2: explicit body look on cell text (not a bare
       // reset — that clears to the named-style default, not Roboto),
       // then inline styles, links included. Shared with the restyle

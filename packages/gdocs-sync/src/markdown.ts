@@ -304,6 +304,42 @@ export function applyHighlights(spans: InlineSpan[]): InlineSpan[] {
   return out.map(({ _si: _, ...span }: InlineSpan & { _si?: number }) => span);
 }
 
+/**
+ * Inside a table cell, `<br>` is the only break markdown has (§87): a
+ * run of 2n is n paragraph breaks ('\n', Enter in Docs), and 2n+1 adds
+ * one line break ('\u000b', Shift+Enter). Paragraph breaks are plain:
+ * Docs reads a paragraph mark back unstyled, so a styled one would
+ * restyle the cell on every push.
+ */
+export function cellBreaks(spans: InlineSpan[]): InlineSpan[] {
+  const out: InlineSpan[] = [];
+  let run = 0;
+  let runSpan: InlineSpan | null = null;
+  const flush = (): void => {
+    if (run === 0) return;
+    for (let i = 0; i < Math.floor(run / 2); i++) out.push({ text: '\n' });
+    if (run % 2 === 1) out.push({ ...runSpan!, text: '\u000b' });
+    run = 0;
+    runSpan = null;
+  };
+  for (const span of spans) {
+    let buf = '';
+    for (const ch of span.text) {
+      if (ch === '\u000b') {
+        if (buf) out.push({ ...span, text: buf }), (buf = '');
+        if (run === 0) runSpan = span;
+        run++;
+      } else {
+        flush();
+        buf += ch;
+      }
+    }
+    if (buf) out.push({ ...span, text: buf });
+  }
+  flush();
+  return out;
+}
+
 /** A block's spans: inline conversion, then highlights (§86). */
 function blockSpans(nodes: PhrasingContent[], soft: 'space' | 'lines' = 'space'): InlineSpan[] {
   return applyHighlights(spansOf(nodes, {}, soft));
@@ -341,7 +377,7 @@ function convertNodes(nodes: RootContent[]): CanonicalBlock[] {
       case 'table':
         blocks.push({
           kind: 'table',
-          rows: node.children.map((row) => row.children.map((cell: TableCell) => blockSpans(cell.children))),
+          rows: node.children.map((row) => row.children.map((cell: TableCell) => cellBreaks(blockSpans(cell.children)))),
         });
         break;
       case 'blockquote': {

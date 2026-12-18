@@ -45,6 +45,8 @@ export const CODE: TextLook = { font: 'Roboto Mono', sizePt: 11, colorHex: '1880
 export const LINK_COLOR_HEX = '1155CC';
 /** `==highlight==` background: Docs' "light yellow 2" (§86). Distinct from comment shading. */
 export const HIGHLIGHT_HEX = 'FFE599';
+/** Space above the second and later paragraphs inside a table cell (§87). */
+export const CELL_PARAGRAPH_GAP_PT = 6;
 
 export const CODE_SPACING: ParaSpacing = { beforePt: 0, afterPt: 2 };
 
