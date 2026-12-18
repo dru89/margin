@@ -2028,9 +2028,10 @@ npm itself recommends this over letting a trusted publisher publish
 directly. Without it, anyone who can push a tag (a leaked GitHub
 token, a compromised Action) ships code to every machine with `gdocs`
 installed globally, and that CLI holds a Google Drive token. The cost
-is one approval per release. The trusted publisher on npmjs.com has
-"Allow npm publish" and "Allow npm dist-tag" both unchecked, so the
-workflow *cannot* publish even if edited to try.
+is one approval per release, made on npmjs.com (Settings → Staged
+packages), so no laptop needs an npm sign-in. The trusted publisher on
+npmjs.com has "Allow npm publish" and "Allow npm dist-tag" both
+unchecked, so the workflow *cannot* publish even if edited to try.
 
 The workflow refuses two things. A tag that doesn't match
 `package.json` would publish a version nobody chose. A commit that

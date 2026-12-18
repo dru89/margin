@@ -83,16 +83,17 @@ git tag gdocs-sync-v<x.y.z> origin/main && git push origin gdocs-sync-v<x.y.z>  
 `package.json` and that the commit is on `main`, runs typecheck, the
 offline suite and the build, then **stages** the version with
 `npm stage publish`. Staged means uploaded but not public: someone with
-2FA on the npm account approves it before it ships.
+2FA on the npm account approves it before it ships. Approve on
+npmjs.com at <https://www.npmjs.com/settings/dru89/staged-packages>; no
+npm sign-in on a laptop is needed. The CLI route also works from any
+signed-in machine:
 
 ```bash
 npm stage list @dru89/gdocs-sync      # find the stage id
 npm stage approve <stage-id>          # prompts for 2FA; this is the release
 ```
 
-Approving needs a signed-in npm session somewhere. npmjs.com may also
-offer approval in the package's settings; the CLI docs only describe the
-command. The workflow authenticates with npm trusted publishing, so
+The workflow authenticates with npm trusted publishing, so
 there is no token to rotate. The trust is configured once on npmjs.com
 under the package's Settings → Trusted publisher: GitHub Actions, owner
 `dru89`, repository `margin`, workflow `gdocs-sync-publish.yml`, no
