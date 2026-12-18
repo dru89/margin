@@ -60,6 +60,7 @@ export interface GDocStructuralElement {
 export interface GDocDocument {
   documentId?: string;
   revisionId?: string;
+  documentStyle?: { documentFormat?: { documentMode?: string } };
   body?: { content?: GDocStructuralElement[] };
   lists?: Record<
     string,

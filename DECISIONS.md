@@ -1923,3 +1923,66 @@ what fraction of anchors survive. A couple of hundred lines, no
 packaging, no plugin. If anchors hold, the plan is sound *and* there is
 a real caller to design the API against. If they do not, that is worth
 knowing before building a seam rather than after.
+
+## 78. Tables: floor-aware page fit, a pageless budget, and no blank line above any table
+
+A doc pushed with `gdocs push` 0.6.2 came back needing hand fixes.
+Comparing it to the hand-tuned copy, element by element, showed three
+kinds of change and nothing else: wider columns, blank paragraphs
+removed above tables, and (from an earlier gpush.py create) the
+title's space-above. The first two are engine behavior.
+
+**Page fit takes width from slack, not from every column.** The old
+fit scaled every column by the same factor once a table overflowed
+468pt, so columns already at their unbreakable floor shrank too: an
+ID column sized for "OQ10" and a one-word "Blocks" column holding
+"Everything" both wrapped mid-word. Each column now carries a floor
+(longest token or bold header, plus padding) next to its natural
+width, and fit removes width from the slack above the floors in
+proportion to that slack. Floor-bound columns keep their width; the
+long-text columns, which wrap anyway, absorb the cut. Only when the
+floors alone overflow does the old water-fill run, over the floors.
+After this change the floor-bound columns land within a point of the
+hand-tuned widths.
+
+**Pageless tables get 540pt, not 468.** Docs are created pageless by
+default (issues #53, #54), and in pageless mode a table may run past
+the text column. The hand-tuned copy widened six of eight tables past
+468pt, to at most 547pt (7.6in). The budget is the doc's actual mode
+on update (read from `documentStyle`, so a user who flipped a doc to
+paged gets paged fit), the push option on create, and 468 for library
+callers that pass neither.
+
+**Wrap tier `28·√typical − 20` (reference: 26).** Before the fit
+squeezed them, the hand-tuned wrapping columns were 5–10% wider than
+the reference formula: "Who decides" 105 → 115, "Description" 228 →
+245, "Effect on testers" 178 → 187. 28 lands within a few points on
+each. The one-line tier matched the hand-tuned widths already and is
+unchanged.
+
+**Not changed: pooling.** Column 0 still pools by header prefix, so
+every `#` column in a doc shares the widest one's natural width. The
+hand-tuned copy un-pooled those (43/36/33pt across tables with
+different headers) while keeping identical-header tables identical.
+Tightening the key to the full header row would match that. It is a
+reference deviation for a few points of width and was left for a
+second data point.
+
+**No blank line above a table, after any block.** §56 absorbed the
+preceding newline only after a plain paragraph, because the absorbed
+block's old newline stays behind *after* the table in that block's
+style and read back as a phantom heading/list/quote. Probing showed
+the API refuses to delete the newline *before* a table but allows
+deleting that leftover one when a paragraph follows it. So the table
+now absorbs after any block, and the leftover is deleted in the same
+batch as the cell fills (first, since it sits past every cell). When
+a table follows instead, the leftover is the mandatory separator: it
+is restyled to body text and shrunk, as stacked tables already were.
+This also fixed the update path. A table rebuilt as the first block
+of a region was inserted at the start of the *next* block, so the
+auto-newline took that block's style: the empty HEADING_2 above the
+"Known gaps" table. A region now absorbs the newline of the block
+before it when that block ends exactly at the insertion point and is
+not a table or callout. Covered live by `blanks.live.test.ts`; the
+fake client does not model `insertTable`.
+

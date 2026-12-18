@@ -29,6 +29,7 @@ interface TabShape {
     body?: GDocDocument['body'];
     lists?: GDocDocument['lists'];
     inlineObjects?: GDocDocument['inlineObjects'];
+    documentStyle?: GDocDocument['documentStyle'];
   };
   childTabs?: TabShape[];
 }
@@ -61,6 +62,7 @@ function tabView(doc: TabbedDoc, tabId: string): GDocDocument {
     body: tab.documentTab.body,
     lists: tab.documentTab.lists,
     inlineObjects: tab.documentTab.inlineObjects,
+    documentStyle: tab.documentTab.documentStyle,
   };
 }
 
