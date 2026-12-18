@@ -46,13 +46,30 @@ ${body}`;
     await updateFromMarkdown(client!, documentId, md('9'));
     const doc = await client!.getDocument(documentId);
     const table = (doc.body?.content ?? []).find((el) => el.table);
+    // The API omits a run's font when it equals the paragraph's named
+    // style default (observed 2026-12: cell runs written with an
+    // explicit Roboto read back as `{}`). Resolve the effective font —
+    // run, else the paragraph's named style, else NORMAL_TEXT — so a
+    // cell that caught the heading's Lato (explicitly, or by inheriting
+    // HEADING_2) still fails. DECISIONS §83.
+    const named = new Map<string, string | undefined>(
+      ((doc as any).namedStyles?.styles ?? []).map((s: any) => [
+        s.namedStyleType,
+        s.textStyle?.weightedFontFamily?.fontFamily,
+      ]),
+    );
     const fonts: string[] = [];
     for (const row of table!.table!.tableRows ?? []) {
       for (const cell of row.tableCells ?? []) {
         for (const inner of cell.content ?? []) {
+          const style = inner.paragraph?.paragraphStyle?.namedStyleType ?? 'NORMAL_TEXT';
           for (const pe of inner.paragraph?.elements ?? []) {
-            const f = pe.textRun?.textStyle?.weightedFontFamily?.fontFamily;
-            if (f && pe.textRun?.content?.trim()) fonts.push(f);
+            if (!pe.textRun?.content?.trim()) continue;
+            const f =
+              pe.textRun.textStyle?.weightedFontFamily?.fontFamily ??
+              named.get(style) ??
+              named.get('NORMAL_TEXT');
+            fonts.push(f ?? '(unresolved)');
           }
         }
       }

@@ -2105,6 +2105,42 @@ block above and writes into it, since text can't be inserted at a
 table's own start index. After another table, it writes into the
 separator.
 
+## 83. Live-tier assertions resolve effective values; an unreadable fixture skips
+
+Two live-tier failures, both present on `main` before the 0.7/0.8 table
+work, were the tests' fault rather than the engine's.
+
+**SI-2 asserted a value the API no longer returns.** The cell fill
+writes `weightedFontFamily: Roboto`, 11pt, black on every cell run
+(`tableCellTextRequests`, logged on a probe doc). The Docs API now
+reads those runs back as `{}` for body cells and `{bold, foregroundColor}`
+for header cells: it drops any property equal to the paragraph's named
+style, and NORMAL_TEXT is Roboto 11pt. So "no run reports a font"
+means "every run matches the default," which is the passing case. SI-2
+now resolves the effective font (run, else the paragraph's named
+style, else NORMAL_TEXT) and asserts Roboto. That still fails both
+ways the original bug could recur: a cell run carrying the heading's
+Lato explicitly, or a cell paragraph inheriting HEADING_2. Any future
+live assertion on a text style should resolve it the same way rather
+than read the run's own `textStyle`.
+
+**The fixture tests were reading as the wrong account.** The cached
+token has full `drive` scope (tokeninfo confirms it), so `drive.file`
+was not the cause. The token belongs to a different Google account
+from the one that decorated the fixture docs by hand: Drive answers
+`files.get` with 404 and the Docs API with 403. No scope fixes that.
+The fix is access, which only the owner can grant: share the fixtures
+with the testing account as Commenter (Viewer cannot see suggestions,
+which CP-R2 needs; Editor would let CP-R4's refusal test write if the
+suggestions were ever cleared), or sign in as the owner.
+
+Until then the harness probes each fixture with one `files.get` and
+skips its tests on 404/403, printing why and what to do. Any other
+status still fails, so an outage or a broken client doesn't pass as a
+skip. Skipping beats failing here because the failure says nothing
+about the engine, and a run that always has red in it trains people to
+ignore red.
+
 ## 84. Changed tables are patched in place, not rebuilt (#26, tables)
 
 A push rebuilt any table whose text changed: delete the whole table,

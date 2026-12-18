@@ -8,7 +8,7 @@
 import { describe, expect, it } from 'vitest';
 import { hasPendingSuggestions } from '../../src/gdoc.ts';
 import { fetchAsMarkdown, updateFromMarkdown } from '../../src/sync.ts';
-import { client, drive, token } from './harness.ts';
+import { client, drive, fixtureSkipReason, token } from './harness.ts';
 import { CP_ANCHORS_FIXTURE_DOC_ID as FIXTURE } from './fixtures.ts';
 
 interface CommentsList {
@@ -20,7 +20,9 @@ interface CommentsList {
   }[];
 }
 
-describe.skipIf(!token)('durable fixture — anchored comments & suggestions (read-only)', () => {
+const unreadable = await fixtureSkipReason(FIXTURE);
+
+describe.skipIf(!token || unreadable !== null)('durable fixture — anchored comments & suggestions (read-only)', () => {
   it('CP-R1: four UI-anchored comments with expected quotes; BULLSEYE thread has a reply', async () => {
     const { comments } = await drive<CommentsList>(
       `${FIXTURE}/comments?fields=comments(id,anchor,quotedFileContent,replies(content))&pageSize=50`,
