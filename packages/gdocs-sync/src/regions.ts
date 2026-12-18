@@ -19,7 +19,17 @@ export interface RebuildRegion {
   insertBeforeOld: number;
 }
 
-export function planRegions(ops: DiffOp[]): RebuildRegion[] {
+/** Table → table modifies are always patched in place (§84). */
+export function isTablePatch(op: DiffOp): boolean {
+  return op.op === 'modify' && op.oldBlock.kind === 'table' && op.newBlock.kind === 'table';
+}
+
+/**
+ * `inPlace` marks modifies the orchestrator edits in place rather than
+ * rebuilds (tables, §84; prose splices, §85); for region purposes they
+ * are keeps.
+ */
+export function planRegions(ops: DiffOp[], inPlace: (op: DiffOp) => boolean = isTablePatch): RebuildRegion[] {
   const regions: RebuildRegion[] = [];
   let current: RebuildRegion | null = null;
   // Tracks the old-side index the cursor sits before, for insert-only regions.
@@ -31,10 +41,7 @@ export function planRegions(ops: DiffOp[]): RebuildRegion[] {
   };
 
   for (const op of ops) {
-    // Table → table modifies are patched in place (§84), so for region
-    // purposes they're keeps too.
-    const tablePatch = op.op === 'modify' && op.oldBlock.kind === 'table' && op.newBlock.kind === 'table';
-    if (op.op === 'keep' || op.op === 'restyle' || tablePatch) {
+    if (op.op === 'keep' || op.op === 'restyle' || (op.op === 'modify' && inPlace(op))) {
       // Restyles patch in place (no rebuild) — handled separately by
       // the orchestrator; for region purposes they're keeps.
       flush();

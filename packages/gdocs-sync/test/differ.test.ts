@@ -110,3 +110,39 @@ describe('UREGION — contiguous rebuild regions', () => {
     expect(planRegions(diffBlocks(blocks, blocks))).toHaveLength(0);
   });
 });
+
+describe('runs of edits pair block by block (§85)', () => {
+  const P = (text: string) => ({ kind: 'paragraph' as const, spans: [{ text }] });
+  const H = (level: number, text: string) => ({ kind: 'heading' as const, level, spans: [{ text }] });
+
+  it('consecutive edited paragraphs all become modifies, in order', () => {
+    // The LCS emits this run as three deletes then three inserts; only
+    // the adjacent pair used to fuse, so two of three were rebuilt.
+    const ops = diffBlocks(
+      [P('keep'), P('one'), P('two'), P('three'), P('end')],
+      [P('keep'), P('one, edited'), P('two, edited'), P('three, edited'), P('end')],
+    );
+    const mods = ops.filter((o) => o.op === 'modify');
+    expect(mods.map((o) => (o as { oldIndex: number }).oldIndex)).toEqual([1, 2, 3]);
+    expect(ops.some((o) => o.op === 'delete' || o.op === 'insert')).toBe(false);
+  });
+
+  it('kinds and heading levels only pair with their own kind', () => {
+    const ops = diffBlocks(
+      [P('a'), H(2, 'Head'), P('b')],
+      [P('a, edited'), H(3, 'Head, edited'), P('b, edited')],
+    );
+    expect(ops.filter((o) => o.op === 'modify')).toHaveLength(2);
+    expect(ops.filter((o) => o.op === 'delete')).toHaveLength(1);
+    expect(ops.filter((o) => o.op === 'insert')).toHaveLength(1);
+  });
+
+  it('an inserted block inside a run of edits stays an insert, and the edits still pair', () => {
+    const ops = diffBlocks(
+      [P('keep'), P('alpha beta'), P('gamma delta'), P('end')],
+      [P('keep'), P('alpha beta, edited'), P('brand new'), P('gamma delta, edited'), P('end')],
+    );
+    expect(ops.filter((o) => o.op === 'modify').map((o) => (o as { newIndex: number }).newIndex)).toEqual([1, 3]);
+    expect(ops.filter((o) => o.op === 'insert').map((o) => (o as { newIndex: number }).newIndex)).toEqual([2]);
+  });
+});

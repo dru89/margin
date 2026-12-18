@@ -25,14 +25,14 @@ import {
   metaEquals,
   parseDocMeta,
 } from './meta.ts';
-import { diffBlocks } from './differ.ts';
-import { planTablePatch, spliceRequests, textEdits } from './tablepatch.ts';
+import { diffBlocks, type DiffOp } from './differ.ts';
+import { planTablePatch, spliceRequests, textEdits, type TextEdit } from './tablepatch.ts';
 import type { DocsClient, GDocDocument, GDocRequest, GDocStructuralElement } from './gdoc.ts';
 import { hasPendingSuggestions } from './gdoc.ts';
 import { serializeBlocks } from './serialize.ts';
 import { markdownToBlocks, splitFrontmatter, stripCommentsSection } from './markdown.ts';
 import { docToBlocks } from './reader.ts';
-import { planRegions } from './regions.ts';
+import { isTablePatch, planRegions } from './regions.ts';
 import {
   PAGELESS_TABLE_WIDTH_PT,
   PAGE_WIDTH_PT,
@@ -391,6 +391,50 @@ async function patchTable(
   await client.batchUpdate(docId, style, found.doc.revisionId);
   written += style.length;
   return written;
+}
+
+/**
+ * The doc's text over a block's range, paragraphs joined by '\n',
+ * without the block's final newline. Null when the range holds anything
+ * but plain text runs (chips, inline images): those are one index unit
+ * in the doc but not in the markdown, so a text diff can't address them.
+ */
+function docBlockText(doc: GDocDocument, start: number, end: number): string | null {
+  let text = '';
+  for (const el of doc.body?.content ?? []) {
+    if ((el.startIndex ?? -1) < start || (el.endIndex ?? 0) > end) continue;
+    if (!el.paragraph) return null;
+    for (const run of el.paragraph.elements ?? []) {
+      if (run.textRun?.content === undefined) return null;
+      text += run.textRun.content;
+    }
+  }
+  return text.endsWith('\n') ? text.slice(0, -1) : text;
+}
+
+const PROSE_KINDS = new Set(['paragraph', 'heading', 'blockquote']);
+
+/**
+ * An edited paragraph, heading or quote that can be spliced in place
+ * (§85): its old text read from the doc, the word edits to the new text.
+ * Null keeps the old delete+rebuild: chips or images on either side, or
+ * a quote gaining or losing paragraphs (its inner/edge spacing differs).
+ */
+function prosePlan(
+  doc: GDocDocument,
+  read: { startIndex: number; endIndex: number },
+  oldBlock: CanonicalBlock,
+  newBlock: CanonicalBlock,
+): { start: number; edits: TextEdit[] } | null {
+  if (!PROSE_KINDS.has(oldBlock.kind) || oldBlock.kind !== newBlock.kind) return null;
+  if (oldBlock.kind === 'heading' && newBlock.kind === 'heading' && oldBlock.level !== newBlock.level) return null;
+  const spans = (newBlock as { spans: InlineSpan[] }).spans;
+  if (spans.some((sp) => sp.chip || sp.image)) return null;
+  const oldText = docBlockText(doc, read.startIndex, read.endIndex);
+  if (oldText === null) return null;
+  const newText = spanText(spans);
+  if (oldBlock.kind === 'blockquote' && oldText.split('\n').length !== newText.split('\n').length) return null;
+  return { start: read.startIndex, edits: textEdits(oldText, newText) };
 }
 
 function nthTable(doc: GDocDocument, n: number): GDocStructuralElement | null {
@@ -876,7 +920,15 @@ export async function updateFromMarkdown(
   const { meta: mdMeta, blocks: mdBlocks } = mdToCanonicalWithMeta(markdown);
   const metaChanged = !metaEquals(mdMeta, docMeta.meta);
   const ops = diffBlocks(readBlocks.map((r) => r.block), mdBlocks);
-  const regions = planRegions(ops);
+  // Prose edits that can be spliced in place (§85) stay out of the
+  // regions, like table patches (§84); the rest rebuild as before.
+  const splices = new Map<DiffOp, { start: number; edits: TextEdit[]; block: CanonicalBlock }>();
+  for (const op of ops) {
+    if (op.op !== 'modify') continue;
+    const plan = prosePlan(doc, readBlocks[op.oldIndex]!, op.oldBlock, op.newBlock);
+    if (plan) splices.set(op, { ...plan, block: op.newBlock });
+  }
+  const regions = planRegions(ops, (op) => isTablePatch(op) || splices.has(op));
   const restyles = ops.filter((op) => op.op === 'restyle');
 
   const endIndex = docEndIndex(doc);
@@ -917,8 +969,28 @@ export async function updateFromMarkdown(
   );
   // Region blocks are references into mdBlocks, so widths map by identity.
   const widthByTable = new Map(mdTables.map((t, i) => [t, allWidths[i]!]));
-  // Reverse region order: later edits never shift earlier indices.
-  for (const region of [...regions].reverse()) {
+  // Reverse document order, regions and prose splices interleaved: later
+  // edits never shift earlier indices, so every snapshot index holds. On
+  // a tie (an insert before block k, a splice of block k) the splice goes
+  // first, keeping inserted blocks ahead of block k's text.
+  const work: ({ at: number; region: (typeof regions)[number] } | { at: number; splice: { start: number; edits: TextEdit[]; block: CanonicalBlock } })[] = [
+    ...regions.map((region) => ({ at: region.oldEnd > region.oldStart ? region.oldStart : region.insertBeforeOld, region })),
+    ...[...splices.entries()].map(([op, splice]) => ({ at: (op as { oldIndex: number }).oldIndex + 0.5, splice })),
+  ].sort((a, b) => b.at - a.at);
+  for (const item of work) {
+    if ('splice' in item) {
+      const { start, edits, block } = item.splice;
+      const reqs = [
+        ...[...edits].reverse().flatMap((e) => spliceRequests(start + e.at, e)),
+        ...restyleRequests(block, start),
+      ];
+      if (reqs.length > 0) {
+        await client.batchUpdate(docId, reqs, await revisionOf(client, docId));
+        requestsSent += reqs.length;
+      }
+      continue;
+    }
+    const region = item.region;
     let insertAt: number;
     // Regions touching the doc end swallow stray trailing paragraphs
     // and omit their own final newline (issue #24) — otherwise every

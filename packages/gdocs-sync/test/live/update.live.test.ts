@@ -45,7 +45,7 @@ describe.skipIf(!token)('live update path (CP-pinnable subset)', () => {
     });
 
     const plan = await updateFromMarkdown(client!, documentId, EDITED_MD);
-    expect(plan.regions).toBe(1);
+    expect(plan.regions).toBe(0); // §85: a same-kind paragraph edit is spliced, not rebuilt
     expect(plan.requestsSent).toBeGreaterThan(0);
 
     // CP-5: the changed text is present, the old text gone.
@@ -94,7 +94,7 @@ describe.skipIf(!token)('live update path (CP-pinnable subset)', () => {
     expect(pulled).toMatch(/Jul 21, 2026|2026-07-21/); // chip visible as text
     const edited = pulled.replace('Last paragraph.', 'Last paragraph, EDITED.');
     const plan = await updateFromMarkdown(client!, documentId, edited);
-    expect(plan.regions).toBe(1);
+    expect(plan.regions).toBe(0); // §85: spliced in place
 
     // The chip still exists (would have been destroyed pre-#19).
     const doc1 = await client!.getDocument(documentId);
@@ -150,7 +150,8 @@ describe.skipIf(!token)('live update path (CP-pinnable subset)', () => {
     const { documentId } = await createFromMarkdown(client!, `gdocs-sync CP-noop ${Date.now()}`, BASE_MD);
     trackDoc(documentId);
     const first = await updateFromMarkdown(client!, documentId, EDITED_MD);
-    expect(first.regions).toBe(1);
+    expect(first.regions).toBe(0); // §85: spliced in place
+    expect(first.requestsSent).toBeGreaterThan(0);
     const second = await updateFromMarkdown(client!, documentId, EDITED_MD);
     expect(second.regions).toBe(0);
     expect(second.requestsSent).toBe(0);

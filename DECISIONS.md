@@ -2186,3 +2186,45 @@ rebuild. Lists and code blocks, the rest of #26, are untouched here.
 fetch writes cell line breaks back as `<br>`. GFM has no other way to
 break a line in a cell. Before, `<br>` arrived in Docs as literal text,
 and a cell's real line break collapsed to spaces on fetch.
+
+## 85. Edited paragraphs, headings and quotes are spliced in place
+
+Outside tables (§84), a push still deleted and rebuilt every block
+whose text changed. Change one word in a paragraph and every comment on
+that paragraph was orphaned. Prose is where most comments live.
+
+A same-kind `modify` of a paragraph, heading (same level) or quote is
+now spliced in place, using §84's machinery. A word-level diff of the
+doc's text against the markdown's goes in as the anchor-preserving
+splice, then the block is restyled from the markdown (`restyleRequests`,
+style-only). Splices run in the same reverse-document-order loop as the
+regions, against the read snapshot, so no extra reads are needed and
+every index holds. On a tie (an insert before block k, a splice of
+block k) the splice goes first.
+
+Still rebuilt, by choice:
+
+- A block with a smart chip or an inline image on either side. A chip
+  is one index unit in the doc but its display text in the markdown,
+  and an image needs `insertInlineImage`, so a text diff can't address
+  either.
+- A quote that gains or loses paragraphs, since its inner and edge
+  paragraph spacing differ.
+- A change of kind or heading level.
+- Lists and code blocks, the remaining part of #26.
+
+**The differ now pairs whole runs.** The LCS emits a run of
+consecutively edited blocks as all deletes, then all inserts. The old
+fusion step paired only an adjacent delete+insert, so in a run of N
+edited paragraphs, N−1 were rebuilt. That was true before this change
+and silently orphaned comments on most multi-paragraph edits. Within
+each run, deleted and inserted blocks of the same kind (and heading
+level) are now aligned in order, preferring similar text, and paired
+into modifies. This also replaces §84's table-only run pairing.
+
+Verified in the Docs UI (splice-findings Finding 5): nine comments on
+prose survived one push of every edit type. The first attempt, before
+the run-pairing fix, rebuilt six of the paragraphs and also misattached
+one orphaned comment to unrelated text. A rebuild can be worse than
+lossy. Three `update.live` cases that asserted one rebuilt region for a
+paragraph edit now assert zero: the rule changed.

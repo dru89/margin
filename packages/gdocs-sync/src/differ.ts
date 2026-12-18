@@ -4,6 +4,7 @@
  * into MODIFY so a changed paragraph reads as one edit.
  */
 import { identity, type CanonicalBlock } from './blocks.ts';
+import { align, tokenize } from './tablepatch.ts';
 
 export type DiffOp =
   | { op: 'keep'; oldIndex: number; newIndex: number; block: CanonicalBlock }
@@ -82,35 +83,13 @@ export function diffBlocks(oldBlocks: CanonicalBlock[], newBlocks: CanonicalBloc
   while (i < n) raw.push({ op: 'delete', oldIndex: i, block: oldBlocks[i++]! });
   while (j < m) raw.push({ op: 'insert', newIndex: j, block: newBlocks[j++]! });
 
-  // Tables pair across a whole run of changes, not just adjacent ones:
-  // a changed table next to a changed paragraph would otherwise read as
-  // delete + insert and be rebuilt, orphaning every comment in it. The
-  // k-th deleted table in a run pairs with the k-th inserted one, and the
-  // run is reordered around each pair so old/new order still holds
-  // (§84). Table modifies are patched in place, never rebuilt.
-  const paired = pairTablesInRuns(raw);
-
-  // Fuse delete+insert of the same kind (and heading level) into modify.
-  const ops: DiffOp[] = [];
-  for (let k = 0; k < paired.length; k++) {
-    const a = paired[k]!;
-    if (a.op === 'modify') {
-      ops.push(a);
-      continue;
-    }
-    const b = paired[k + 1];
-    if (
-      a.op === 'delete' &&
-      b?.op === 'insert' &&
-      a.block.kind === b.block.kind &&
-      (a.block.kind !== 'heading' || b.block.kind !== 'heading' || a.block.level === b.block.level)
-    ) {
-      ops.push({ op: 'modify', oldIndex: a.oldIndex, newIndex: b.newIndex, oldBlock: a.block, newBlock: b.block });
-      k++;
-    } else {
-      ops.push(a);
-    }
-  }
+  // Within each run of changes (between keeps), pair deleted blocks with
+  // inserted blocks of the same kind into modifies. The LCS emits a run
+  // of edited blocks as all deletes then all inserts, so pairing only an
+  // adjacent delete+insert caught one block per run and rebuilt the rest,
+  // orphaning their comments. Alignment keeps order and prefers similar
+  // text (§84 tables, §85 prose).
+  const ops = pairRuns(raw);
   // Keeps whose inline styling differs become in-place restyles.
   return ops.map((op) => {
     if (op.op !== 'keep') return op;
@@ -123,8 +102,24 @@ export function diffBlocks(oldBlocks: CanonicalBlock[], newBlocks: CanonicalBloc
   });
 }
 
-/** See diffBlocks: pair deleted and inserted tables within each run of changes. */
-function pairTablesInRuns(raw: DiffOp[]): DiffOp[] {
+/** Same kind, and for headings the same level: the pairable condition. */
+function sameShape(a: CanonicalBlock, b: CanonicalBlock): boolean {
+  if (a.kind !== b.kind) return false;
+  return a.kind !== 'heading' || b.kind !== 'heading' || a.level === b.level;
+}
+
+/** Shared-token ratio of two blocks' identities, 0..1. */
+function similarity(a: CanonicalBlock, b: CanonicalBlock): number {
+  const ta = tokenize(identity(a));
+  const tb = new Set(tokenize(identity(b)));
+  if (ta.length === 0 || tb.size === 0) return 0;
+  let shared = 0;
+  for (const t of ta) if (tb.has(t)) shared++;
+  return shared / Math.max(ta.length, tb.size);
+}
+
+/** See diffBlocks: pair deletes and inserts within each run of changes. */
+function pairRuns(raw: DiffOp[]): DiffOp[] {
   const out: DiffOp[] = [];
   let k = 0;
   while (k < raw.length) {
@@ -140,20 +135,22 @@ function pairTablesInRuns(raw: DiffOp[]): DiffOp[] {
 }
 
 function pairRun(run: DiffOp[]): DiffOp[] {
-  const del = run.find((op) => op.op === 'delete' && op.block.kind === 'table');
-  const ins = run.find((op) => op.op === 'insert' && op.block.kind === 'table');
-  if (!del || !ins || del.op !== 'delete' || ins.op !== 'insert') return run;
-  const before = run.filter(
-    (op) =>
-      (op.op === 'delete' && op.oldIndex < del.oldIndex) || (op.op === 'insert' && op.newIndex < ins.newIndex),
+  const dels = run.filter((op): op is Extract<DiffOp, { op: 'delete' }> => op.op === 'delete');
+  const ins = run.filter((op): op is Extract<DiffOp, { op: 'insert' }> => op.op === 'insert');
+  const pairs = align(dels.length, ins.length, (i, j) =>
+    sameShape(dels[i]!.block, ins[j]!.block) ? 1 + similarity(dels[i]!.block, ins[j]!.block) : -1,
   );
-  const after = run.filter(
-    (op) =>
-      (op.op === 'delete' && op.oldIndex > del.oldIndex) || (op.op === 'insert' && op.newIndex > ins.newIndex),
-  );
-  return [
-    ...before,
-    { op: 'modify', oldIndex: del.oldIndex, newIndex: ins.newIndex, oldBlock: del.block, newBlock: ins.block },
-    ...pairRun(after),
-  ];
+  const out: DiffOp[] = [];
+  let di = 0;
+  let ii = 0;
+  for (const [d, n] of pairs) {
+    while (di < d) out.push(dels[di++]!);
+    while (ii < n) out.push(ins[ii++]!);
+    const del = dels[di++]!;
+    const add = ins[ii++]!;
+    out.push({ op: 'modify', oldIndex: del.oldIndex, newIndex: add.newIndex, oldBlock: del.block, newBlock: add.block });
+  }
+  while (di < dels.length) out.push(dels[di++]!);
+  while (ii < ins.length) out.push(ins[ii++]!);
+  return out;
 }
