@@ -2299,3 +2299,89 @@ Not changed: a bullet nested under a numbered item reads back numbered,
 because a Docs list has one numbering preset for all its levels. Mixed
 bullet and number nesting needs custom list properties, which would be
 its own change.
+
+## 89. A push batches the writes it plans against its snapshot
+
+The Docs quota counts `batchUpdate` calls, 60 a minute per user, not
+the requests inside them. A push spent its calls one edit at a time:
+one per prose splice (plus a read for its revision), three per table
+patch (shape, text, styles, with a read-back between each), one per
+region delete, one for restyles, one for meta, one for page mode on
+create. A push with 14 edited tables reached the quota on its own, and
+each 429 costs 90s in `withQuotaRetry` (§88).
+
+**The queue.** `updateFromMarkdown` now collects every request it
+plans from snapshot indices in one list: restyles, prose splices,
+table patches, a region's delete and its split newline, and meta. The
+sweep is still reverse document order (§85), so each request's indices
+hold whatever was queued ahead of it. A batch applies its requests in
+order, as separate batches would. The requests and their order are
+unchanged; only the call boundaries move. The queue goes out:
+
+- at the head of a region rebuild's first write (`applyBlocksAt`'s
+  `lead`). Every first write there, a text segment or an
+  `insertTable`, is planned without a read, so it can carry them;
+- before a table that has to be patched by reads (below);
+- at the end, with meta.
+
+When the queue goes out on its own before anything else was written,
+it requires the snapshot's revision, so a collaborator's edit since
+the read is refused rather than written at stale indices. Otherwise a
+write reads the current revision, as every write did before.
+
+**Table patches join the sweep.** §84 ran them after the regions and
+meta, each against a fresh read, locating the table by its markdown
+ordinal. They now run at their place in the sweep against the
+snapshot, like a splice: when the sweep reaches a table, nothing before
+it has moved, and its own edits only shift what follows it.
+
+**One request list per table patch.** The phases are the same (shape,
+then text, then styles and chrome), with the same requests. The cell
+indices each phase needs come from `cellLayout` instead of a read-back.
+The layout was measured on a live doc: the first row starts one unit
+past the table, each row and cell opens with a marker unit, a cell's
+content follows its marker, the table ends one unit past its last cell,
+and inserted rows and columns hold empty cells. `batching.test.ts`
+pins the measured numbers for an empty table, a filled one with a
+two-paragraph cell, and one after row and column deletes and inserts.
+
+The prediction is only used when the snapshot agrees with it: the table
+is rectangular and every cell's range matches its text. Merged cells or
+anything but text in a cell fail that check, and the patch falls back
+to the old path with reads between phases (`patchTableByReads`).
+
+**Widths ride with the patch.** A patched table's column widths are
+added to its request list: the columns the end-of-push reconcile (§81)
+would fix, or all of them when a column was added or removed. The
+reconcile still runs last against a fresh read and catches anything
+the patch didn't.
+
+**Create.** Page mode and the meta block go at the head of the first
+content write.
+
+Measured on the live tier (with §88's pacing, one run each, writes
+counted at the client):
+
+| | wall | writes | reads |
+| --- | --- | --- | --- |
+| before | 329s | 297 | 380 |
+| after | 232s | 214 | 312 |
+
+Writes by file, before → after: `tablepatch` 79 → 45, `blanks`
+76 → 65, `prose` 48 → 37, `update` 21 → 13, `si` 18 → 12, `tabs`
+17 → 16, `cellbreaks` 15 → 11, the rest 23 → 15. Writes are
+`batchUpdate` plus `createDocument` (22 in both runs). Most of what
+`tablepatch` still spends is creating its doc: every table on create
+is an `insertTable` and a fill (below).
+
+Not merged, by choice:
+
+- The blank-line cleanup before the diff (§81). The diff reads its
+  result.
+- A table inserted by a rebuild: `insertTable`, read back, fill (§56).
+  The fill's leftover-newline handling depends on what the read shows
+  around the new table, so predicting it is a separate change.
+- The final width reconcile, which needs the settled doc.
+
+`requestsSent` still counts requests, not calls. RT-1 is unaffected: an
+identical push queues nothing.

@@ -26,7 +26,14 @@ import {
   parseDocMeta,
 } from './meta.ts';
 import { diffBlocks, type DiffOp } from './differ.ts';
-import { planTablePatch, spliceRequests, textEdits, type TextEdit } from './tablepatch.ts';
+import {
+  cellLayout,
+  planTablePatch,
+  spliceRequests,
+  textEdits,
+  type TablePatchPlan,
+  type TextEdit,
+} from './tablepatch.ts';
 import type { DocsClient, GDocDocument, GDocRequest, GDocStructuralElement } from './gdoc.ts';
 import { hasPendingSuggestions } from './gdoc.ts';
 import { serializeBlocks } from './serialize.ts';
@@ -300,35 +307,33 @@ async function locateTable(
   return el ? { doc, el } : null;
 }
 
+/** A table element's cells as the doc holds them: text and content range. */
+interface DocTableCells {
+  texts: string[][];
+  starts: (number | undefined)[][];
+  ends: (number | undefined)[][];
+}
+
+function readTableCells(el: GDocStructuralElement): DocTableCells {
+  const rows = el.table?.tableRows ?? [];
+  return {
+    texts: rows.map((r) => (r.tableCells ?? []).map(docCellText)),
+    starts: rows.map((r) => (r.tableCells ?? []).map((c) => c.content?.[0]?.startIndex)),
+    ends: rows.map((r) => (r.tableCells ?? []).map((c) => c.content?.[c.content.length - 1]?.endIndex)),
+  };
+}
+
 /**
- * Patch a table in place to match `rows` (issue #26, DECISIONS §84):
- * delete and insert only the rows/columns that went away or are new,
- * then edit each cell's text with the anchor-preserving splice, then
- * restyle. Comments anchored in untouched cells, and in untouched words
- * of edited cells, survive. Returns the write requests sent.
+ * Phase 1 of a patch: deletes from the end, then inserts in new order,
+ * so each insert's reference row/column already matches the new table.
  */
-async function patchTable(
-  client: DocsClient,
-  docId: string,
-  ordinal: number,
-  rows: InlineSpan[][][],
-): Promise<number> {
-  let found = await locateTable(client, docId, ordinal);
-  if (!found || found.el.startIndex === undefined) throw new Error(`table ${ordinal} not found for patching`);
-  const tableStart = found.el.startIndex;
+function tableShapeRequests(tableStart: number, plan: TablePatchPlan): GDocRequest[] {
   const at = (rowIndex: number, columnIndex: number) => ({
     tableStartLocation: { index: tableStart },
     rowIndex,
     columnIndex,
   });
-  const oldCells = (found.el.table?.tableRows ?? []).map((r) => (r.tableCells ?? []).map(docCellText));
-  const newCells = rows.map((r) => r.map((c) => spanText(c)));
-  const plan = planTablePatch(oldCells, newCells);
-  let written = 0;
-
-  // 1. Shape: deletes from the end, then inserts in new order, so each
-  //    insert's reference row/column already matches the new table.
-  const shape: GDocRequest[] = [
+  return [
     ...[...plan.deleteCols].sort((a, b) => b - a).map((c) => ({ deleteTableColumn: { tableCellLocation: at(0, c) } })),
     ...[...plan.deleteRows].sort((a, b) => b - a).map((r) => ({ deleteTableRow: { tableCellLocation: at(r, 0) } })),
     ...[...plan.insertRows].sort((a, b) => a - b).map((r) => ({
@@ -340,41 +345,47 @@ async function patchTable(
         : { tableCellLocation: at(0, c - 1), insertRight: true },
     })),
   ];
-  if (shape.length > 0) {
-    await client.batchUpdate(docId, shape, found.doc.revisionId);
-    written += shape.length;
-    found = await locateTable(client, docId, ordinal);
-    if (!found) throw new Error(`table ${ordinal} lost while patching its shape`);
-  }
+}
 
-  // 2. Text: per-cell word diffs as splices, all in reverse document order.
-  const cellsNow = found.el.table?.tableRows ?? [];
+/**
+ * Phase 2: per-cell word diffs from `have` to `want` as splices, all in
+ * reverse document order. `starts` are the cells' content starts in the
+ * table as it stands once phase 1 has applied.
+ */
+function tableTextRequests(
+  starts: (number | undefined)[][],
+  have: string[][],
+  want: string[][],
+): GDocRequest[] {
   const text: { start: number; reqs: GDocRequest[] }[] = [];
-  cellsNow.forEach((row, r) =>
-    (row.tableCells ?? []).forEach((cell, c) => {
-      const start = cell.content?.[0]?.startIndex;
-      const target = newCells[r]?.[c];
+  starts.forEach((row, r) =>
+    row.forEach((start, c) => {
+      const target = want[r]?.[c];
       if (start === undefined || target === undefined) return;
-      const edits = textEdits(docCellText(cell), target);
+      const edits = textEdits(have[r]?.[c] ?? '', target);
       const reqs = [...edits].reverse().flatMap((e) => spliceRequests(start + e.at, e));
       if (reqs.length > 0) text.push({ start, reqs });
     }),
   );
-  if (text.length > 0) {
-    const reqs = text.sort((a, b) => b.start - a.start).flatMap((t) => t.reqs);
-    await client.batchUpdate(docId, reqs, found.doc.revisionId);
-    written += reqs.length;
-    found = await locateTable(client, docId, ordinal);
-    if (!found) throw new Error(`table ${ordinal} lost while patching its text`);
-  }
+  return text.sort((a, b) => b.start - a.start).flatMap((t) => t.reqs);
+}
 
-  // 3. Styles from the markdown, every cell (style-only: anchors are
-  //    unaffected), paragraph style before text style (SI-2), then chrome.
+/**
+ * Phase 3: styles from the markdown, every cell (style-only: anchors
+ * are unaffected), paragraph style before text style (SI-2), then
+ * chrome. `starts`/`ends` are the cells' content ranges once phase 2
+ * has applied.
+ */
+function tableStyleRequests(
+  tableStart: number,
+  starts: (number | undefined)[][],
+  ends: (number | undefined)[][],
+  rows: InlineSpan[][][],
+): GDocRequest[] {
   const style: GDocRequest[] = [];
-  (found.el.table?.tableRows ?? []).forEach((row, r) =>
-    (row.tableCells ?? []).forEach((cell, c) => {
-      const start = cell.content?.[0]?.startIndex;
-      const end = cell.content?.[cell.content.length - 1]?.endIndex;
+  starts.forEach((row, r) =>
+    row.forEach((start, c) => {
+      const end = ends[r]?.[c];
       const spans = rows[r]?.[c];
       if (start === undefined || end === undefined || !spans) return;
       style.push({
@@ -389,6 +400,113 @@ async function patchTable(
     }),
   );
   style.push(...tableChromeRequests(tableStart, rows.length, rows[0]?.length ?? 1));
+  return style;
+}
+
+/**
+ * Patch a table in place to match `rows` (issue #26, DECISIONS §84) as
+ * ONE request list against the read snapshot (§89): shape, then text,
+ * then styles, then the column widths the markdown plans for it. The
+ * cell indices each phase needs are predicted with `cellLayout` instead
+ * of read back between phases. That needs the table's layout to be the
+ * plain one `cellLayout` describes — rectangular, every cell nothing
+ * but text — so the snapshot is checked against the prediction first;
+ * null means it isn't, and the caller patches by reads instead.
+ *
+ * The requests are the same ones the three-batch version sends, in the
+ * same order; only the index source differs. Nothing outside the table
+ * moves until the text phase, and that only shifts what follows the
+ * table, so it fits the reverse-document-order sweep like a splice.
+ */
+function tablePatchRequests(
+  el: GDocStructuralElement,
+  rows: InlineSpan[][][],
+  widths: number[] | undefined,
+): GDocRequest[] | null {
+  const tableStart = el.startIndex;
+  if (tableStart === undefined || el.endIndex === undefined) return null;
+  const read = readTableCells(el);
+  const cols = read.texts[0]?.length ?? 0;
+  if (cols === 0 || read.texts.some((r) => r.length !== cols)) return null;
+  const lengths = (texts: string[][]) => texts.map((r) => r.map((t) => t.length + 1));
+  const now = cellLayout(tableStart, lengths(read.texts));
+  const holds =
+    now.end === el.endIndex &&
+    now.starts.every((row, r) =>
+      row.every((s, c) => read.starts[r]![c] === s && read.ends[r]![c] === s + read.texts[r]![c]!.length + 1),
+    );
+  if (!holds) return null;
+
+  const newCells = rows.map((r) => r.map((c) => spanText(c)));
+  const plan = planTablePatch(read.texts, newCells);
+  // After the shape: kept cells keep their text, new cells are empty.
+  const shaped = plan.source.map((row) => row.map((s) => (s ? read.texts[s.row]![s.col]! : '')));
+  const shapedStarts = cellLayout(tableStart, lengths(shaped)).starts;
+  // After the text: each cell holds its target (a ragged markdown row
+  // leaves the cells past its end as they were).
+  const final = shaped.map((row, r) => row.map((t, c) => newCells[r]?.[c] ?? t));
+  const finalStarts = cellLayout(tableStart, lengths(final)).starts;
+  const finalEnds = finalStarts.map((row, r) => row.map((s, c) => s + final[r]![c]!.length + 1));
+
+  // Widths: what the end-of-push reconcile (§81) would otherwise send
+  // in a write of its own. Any column added or removed resets them all.
+  const widthReqs: GDocRequest[] = [];
+  if (widths && widths.length === (rows[0]?.length ?? 0)) {
+    const props = el.table?.tableStyle?.tableColumnProperties ?? [];
+    const reshaped = plan.deleteCols.length > 0 || plan.insertCols.length > 0;
+    columnWidthRequests(tableStart, widths).forEach((req, c) => {
+      const from = plan.source[0]?.[c]?.col;
+      const have = from === undefined ? undefined : props[from];
+      const same =
+        !reshaped && have?.widthType === 'FIXED_WIDTH' && Math.abs((have.width?.magnitude ?? 0) - widths[c]!) < 0.5;
+      if (!same) widthReqs.push(req);
+    });
+  }
+  return [
+    ...tableShapeRequests(tableStart, plan),
+    ...tableTextRequests(shapedStarts, shaped, newCells),
+    ...tableStyleRequests(tableStart, finalStarts, finalEnds, rows),
+    ...widthReqs,
+  ];
+}
+
+/**
+ * The same patch with a read-back between phases: the fallback for a
+ * table whose layout `tablePatchRequests` can't predict (merged cells,
+ * anything but text in a cell). Returns the write requests sent.
+ */
+async function patchTableByReads(
+  client: DocsClient,
+  docId: string,
+  ordinal: number,
+  rows: InlineSpan[][][],
+): Promise<number> {
+  let found = await locateTable(client, docId, ordinal);
+  if (!found || found.el.startIndex === undefined) throw new Error(`table ${ordinal} not found for patching`);
+  const tableStart = found.el.startIndex;
+  const newCells = rows.map((r) => r.map((c) => spanText(c)));
+  const plan = planTablePatch(readTableCells(found.el).texts, newCells);
+  let written = 0;
+
+  const shape = tableShapeRequests(tableStart, plan);
+  if (shape.length > 0) {
+    await client.batchUpdate(docId, shape, found.doc.revisionId);
+    written += shape.length;
+    found = await locateTable(client, docId, ordinal);
+    if (!found) throw new Error(`table ${ordinal} lost while patching its shape`);
+  }
+
+  const shaped = readTableCells(found.el);
+  const text = tableTextRequests(shaped.starts, shaped.texts, newCells);
+  if (text.length > 0) {
+    await client.batchUpdate(docId, text, found.doc.revisionId);
+    written += text.length;
+    found = await locateTable(client, docId, ordinal);
+    if (!found) throw new Error(`table ${ordinal} lost while patching its text`);
+  }
+
+  const final = readTableCells(found.el);
+  const style = tableStyleRequests(tableStart, final.starts, final.ends, rows);
   await client.batchUpdate(docId, style, found.doc.revisionId);
   written += style.length;
   return written;
@@ -492,6 +610,12 @@ interface ApplyOptions {
    * instead of leaving a blank line above itself.
    */
   absorbLeadingNewline?: boolean;
+  /**
+   * Requests to send at the head of this call's first batchUpdate
+   * (§89): writes the caller planned against the same snapshot that
+   * nothing here depends on reading back.
+   */
+  lead?: GDocRequest[];
 }
 
 /** Stage every image block's source: URLs fetched-to-measure; local
@@ -561,6 +685,15 @@ async function applyBlocksAt(
   // plain paragraphs only because the leftover used to stay.
   let absorbableNewline = opts.absorbLeadingNewline ?? false;
   let pending: CanonicalBlock[] = [];
+  // Requests the caller queued for this call's first write (§89). Every
+  // first write here is planned without a read, so it can carry them.
+  let lead = opts.lead ?? [];
+  const write = async (requests: GDocRequest[], revision?: string): Promise<void> => {
+    const all = lead.length > 0 ? [...lead, ...requests] : requests;
+    lead = [];
+    await client.batchUpdate(docId, all, revision);
+    written += all.length;
+  };
 
   const flush = async (): Promise<void> => {
     if (pending.length === 0) return;
@@ -573,8 +706,7 @@ async function applyBlocksAt(
     });
     afterTable = false;
     const revision = await revisionOf(client, docId);
-    await client.batchUpdate(docId, segment.requests, revision);
-    written += segment.requests.length;
+    await write(segment.requests, revision);
     cursor += segment.insertedLength;
     absorbableNewline = segment.insertedLength > 0 && !(opts.omitTrailingNewline && flushedFinal);
     pending = [];
@@ -590,12 +722,7 @@ async function applyBlocksAt(
       const calloutAbsorbed = absorbableNewline;
       const calloutInsertAt = calloutAbsorbed ? cursor - 1 : cursor;
       absorbableNewline = false;
-      await client.batchUpdate(
-        docId,
-        [{ insertTable: { rows: 1, columns: 1, location: { index: calloutInsertAt } } }],
-        revision0,
-      );
-      written += 1;
+      await write([{ insertTable: { rows: 1, columns: 1, location: { index: calloutInsertAt } } }], revision0);
       const doc0 = await client.getDocument(docId);
       const tableEl = nthTable(doc0, tableOrdinal);
       tableOrdinal++;
@@ -608,8 +735,7 @@ async function applyBlocksAt(
       if (calloutAbsorbed) {
         const leftover = leftoverNewlineRequests(doc0, tableEl);
         if (leftover.length > 0) {
-          await client.batchUpdate(docId, leftover, doc0.revisionId);
-          written += leftover.length;
+          await write(leftover, doc0.revisionId);
         }
       }
       // Title paragraph: bold, accent-colored (no emoji — the tint is
@@ -629,8 +755,7 @@ async function applyBlocksAt(
         images: opts.images,
         omitTrailingNewline: true,
       });
-      await client.batchUpdate(docId, segment.requests, await revisionOf(client, docId));
-      written += segment.requests.length;
+      await write(segment.requests, await revisionOf(client, docId));
       // Cell spacing bookends (beta feedback): 4pt above the first
       // paragraph and 4pt below the last, replacing the body default
       // 10pt after-spacing that made the box bottom-heavy. Middle
@@ -662,8 +787,7 @@ async function applyBlocksAt(
           },
         });
       }
-      await client.batchUpdate(docId, spacingRequests);
-      written += spacingRequests.length;
+      await write(spacingRequests);
       // Chrome: tint, padding, accent left border, full page width.
       const tStart = { index: tableEl.startIndex };
       const border = {
@@ -702,8 +826,7 @@ async function applyBlocksAt(
         ...columnWidthRequests(tableEl.startIndex, [468]),
         ...(stacked ? shrinkSeparatorRequests(tableEl.startIndex) : []),
       ];
-      await client.batchUpdate(docId, chromeRequests, undefined);
-      written += chromeRequests.length;
+      await write(chromeRequests, undefined);
       const after = await client.getDocument(docId);
       const filled = nthTable(after, tableOrdinal - 1);
       cursor = filled?.endIndex ?? cursor;
@@ -722,12 +845,7 @@ async function applyBlocksAt(
     const tableInsertAt = tableAbsorbed ? cursor - 1 : cursor;
     absorbableNewline = false;
     const revision = await revisionOf(client, docId);
-    await client.batchUpdate(
-      docId,
-      [{ insertTable: { rows, columns, location: { index: tableInsertAt } } }],
-      revision,
-    );
-    written += 1;
+    await write([{ insertTable: { rows, columns, location: { index: tableInsertAt } } }], revision);
 
     // Locate the just-inserted table and fill cells in reverse order.
     const doc = await client.getDocument(docId);
@@ -791,8 +909,7 @@ async function applyBlocksAt(
       if (tableStacked) cellRequests.push(...shrinkSeparatorRequests(table.startIndex));
     }
     if (cellRequests.length > 0) {
-      await client.batchUpdate(docId, cellRequests, doc.revisionId);
-      written += cellRequests.length;
+      await write(cellRequests, doc.revisionId);
     }
     // Re-read for the post-fill end of the table.
     const after = await client.getDocument(docId);
@@ -802,6 +919,7 @@ async function applyBlocksAt(
   }
   flushedFinal = true;
   await flush();
+  if (lead.length > 0) await write([], await revisionOf(client, docId));
   return written;
 }
 
@@ -826,23 +944,20 @@ export async function createFromMarkdown(
   let contentStart = 1;
   // Pageless by default (issue #53/#54): reference-tool behavior; the
   // mode is set once at creation and never touched on update (the user
-  // may flip it deliberately).
+  // may flip it deliberately). It and the meta block ride on the first
+  // content write (§89): neither depends on reading anything back.
+  const lead: GDocRequest[] = [];
   if (options?.pageless !== false) {
-    await client.batchUpdate(documentId, [
-      {
-        updateDocumentStyle: {
-          documentStyle: { documentFormat: { documentMode: 'PAGELESS' } },
-          fields: 'documentFormat',
-        },
+    lead.push({
+      updateDocumentStyle: {
+        documentStyle: { documentFormat: { documentMode: 'PAGELESS' } },
+        fields: 'documentFormat',
       },
-    ]);
-    requestsSent += 1;
+    });
   }
   if (hasMeta(meta)) {
     const built = buildMetaRequests(meta, 1);
-    const revision = await revisionOf(client, documentId);
-    await client.batchUpdate(documentId, built.requests, revision);
-    requestsSent += built.requests.length;
+    lead.push(...built.requests);
     contentStart += built.length;
   }
   const tableBudgetPt = options?.pageless !== false ? PAGELESS_TABLE_WIDTH_PT : PAGE_WIDTH_PT;
@@ -856,6 +971,7 @@ export async function createFromMarkdown(
     tableWidths,
     tableBudgetPt,
     images,
+    lead,
   });
   return { documentId, requestsSent };
 }
@@ -956,25 +1072,38 @@ export async function updateFromMarkdown(
 
   const endIndex = docEndIndex(doc);
 
+  // Writes planned against the snapshot wait here and go out together
+  // (§89). Everything below runs in reverse document order, so a request
+  // planned from snapshot indices stays valid whatever was queued ahead
+  // of it; a batch applies its requests in order, exactly as separate
+  // batches would. The queue goes out ahead of a region's rebuild (as
+  // the lead of its first write), ahead of a table that has to be
+  // patched by reads, and at the end.
+  let queue: GDocRequest[] = [];
+  let wrote = false; // anything sent since `doc` was read
+  const sendQueue = async (): Promise<void> => {
+    if (queue.length === 0) return;
+    const reqs = queue;
+    queue = [];
+    await client.batchUpdate(docId, reqs, wrote ? await revisionOf(client, docId) : doc.revisionId);
+    requestsSent += reqs.length;
+    wrote = true;
+  };
+
   // Restyles FIRST: pure style patches against read-snapshot indices,
   // valid before any region edit moves content. No deletes → comments
   // anchored in these blocks cannot be orphaned.
   if (restyles.length > 0) {
-    const requests: GDocRequest[] = [];
     for (const op of restyles) {
       if (op.op !== 'restyle') continue;
       const rb = readBlocks[op.oldIndex]!;
       if (op.block.kind === 'list' && rb.items) {
-        requests.push(...restyleListRequests(op.block, rb.items));
+        queue.push(...restyleListRequests(op.block, rb.items));
       } else if (op.block.kind === 'table' && rb.cells) {
-        requests.push(...restyleTableRequests(op.block, rb.cells));
+        queue.push(...restyleTableRequests(op.block, rb.cells));
       } else {
-        requests.push(...restyleRequests(op.block, rb.startIndex));
+        queue.push(...restyleRequests(op.block, rb.startIndex));
       }
-    }
-    if (requests.length > 0) {
-      await client.batchUpdate(docId, requests, doc.revisionId);
-      requestsSent += requests.length;
     }
   }
   // Pooling context is the whole markdown document: plan widths for all
@@ -992,24 +1121,49 @@ export async function updateFromMarkdown(
   );
   // Region blocks are references into mdBlocks, so widths map by identity.
   const widthByTable = new Map(mdTables.map((t, i) => [t, allWidths[i]!]));
-  // Reverse document order, regions and prose splices interleaved: later
-  // edits never shift earlier indices, so every snapshot index holds. On
-  // a tie (an insert before block k, a splice of block k) the splice goes
-  // first, keeping inserted blocks ahead of block k's text.
-  const work: ({ at: number; region: (typeof regions)[number] } | { at: number; splice: { start: number; edits: TextEdit[]; block: CanonicalBlock } })[] = [
+  // Changed tables are patched in place (§84), kept out of the regions.
+  const mdTableOrdinal = (newIndex: number) =>
+    mdBlocks.slice(0, newIndex).filter((b) => b.kind === 'table').length;
+  const tablePatches = ops.filter(
+    (op): op is Extract<typeof op, { op: 'modify' }> =>
+      op.op === 'modify' && op.oldBlock.kind === 'table' && op.newBlock.kind === 'table',
+  );
+  // Reverse document order, regions, prose splices and table patches
+  // interleaved: later edits never shift earlier indices, so every
+  // snapshot index holds. On a tie (an insert before block k, a splice
+  // or patch of block k) block k goes first, keeping inserted blocks
+  // ahead of its text.
+  type Splice = { start: number; edits: TextEdit[]; block: CanonicalBlock };
+  type Patch = Extract<DiffOp, { op: 'modify' }>;
+  const work: ({ at: number; region: (typeof regions)[number] } | { at: number; splice: Splice } | { at: number; patch: Patch })[] = [
     ...regions.map((region) => ({ at: region.oldEnd > region.oldStart ? region.oldStart : region.insertBeforeOld, region })),
     ...[...splices.entries()].map(([op, splice]) => ({ at: (op as { oldIndex: number }).oldIndex + 0.5, splice })),
+    ...tablePatches.map((patch) => ({ at: patch.oldIndex + 0.5, patch })),
   ].sort((a, b) => b.at - a.at);
   for (const item of work) {
     if ('splice' in item) {
       const { start, edits, block } = item.splice;
-      const reqs = [
+      queue.push(
         ...[...edits].reverse().flatMap((e) => spliceRequests(start + e.at, e)),
         ...restyleRequests(block, start),
-      ];
-      if (reqs.length > 0) {
-        await client.batchUpdate(docId, reqs, await revisionOf(client, docId));
-        requestsSent += reqs.length;
+      );
+      continue;
+    }
+    if ('patch' in item) {
+      const op = item.patch;
+      const rows = (op.newBlock as { rows: InlineSpan[][][] }).rows;
+      const start = readBlocks[op.oldIndex]!.startIndex;
+      const el = (doc.body?.content ?? []).find((e) => e.table && e.startIndex === start);
+      const reqs = el ? tablePatchRequests(el, rows, allWidths[mdTableOrdinal(op.newIndex)]) : null;
+      if (reqs) {
+        queue.push(...reqs);
+      } else {
+        // Nothing before this table has moved yet, so its ordinal among
+        // the doc's tables is still the snapshot's.
+        await sendQueue();
+        const ordinal = readBlocks.slice(0, op.oldIndex).filter((r) => r.block.kind === 'table').length;
+        requestsSent += await patchTableByReads(client, docId, ordinal, rows);
+        wrote = true;
       }
       continue;
     }
@@ -1053,13 +1207,7 @@ export async function updateFromMarkdown(
         end = touchesEnd ? endIndex - 1 : Math.min(blockEnd, endIndex - 1);
       }
       if (end > delStart) {
-        const revision = await revisionOf(client, docId);
-        await client.batchUpdate(
-          docId,
-          [{ deleteContentRange: { range: { startIndex: delStart, endIndex: end } } }],
-          revision,
-        );
-        requestsSent += 1;
+        queue.push({ deleteContentRange: { range: { startIndex: delStart, endIndex: end } } });
       }
       insertAt = start;
     } else {
@@ -1072,13 +1220,7 @@ export async function updateFromMarkdown(
         if (isFlowBlock(prev) && prev!.endIndex === insertAt) {
           // Split an empty paragraph off the block above and write into
           // it: text can't be inserted at a table's own start index.
-          const revision = await revisionOf(client, docId);
-          await client.batchUpdate(
-            docId,
-            [{ insertText: { location: { index: insertAt - 1 }, text: '\n' } }],
-            revision,
-          );
-          requestsSent += 1;
+          queue.push({ insertText: { location: { index: insertAt - 1 }, text: '\n' } });
         } else {
           // After another table (or at the doc start) the paragraph above
           // is the separator: write into it.
@@ -1104,7 +1246,12 @@ export async function updateFromMarkdown(
     const widths = region.blocks
       .filter((b) => b.kind === 'table')
       .map((t) => widthByTable.get(t) ?? []);
+    // A pure deletion leaves its delete queued; a rebuild takes the
+    // queue as the lead of its first write.
+    if (region.blocks.length === 0) continue;
     const images = await stageImages(region.blocks, options?.baseDir ?? '', options?.imageStager);
+    const lead = queue;
+    queue = [];
     requestsSent += await applyBlocksAt(client, docId, region.blocks, insertAt, {
       tablesBefore,
       tableWidths: widths,
@@ -1112,7 +1259,9 @@ export async function updateFromMarkdown(
       images,
       omitTrailingNewline: touchesEnd || keepsTableNewline,
       absorbLeadingNewline,
+      lead,
     });
+    wrote = true;
   }
 
   // Meta last (it's the earliest region — content indices above stay
@@ -1126,30 +1275,9 @@ export async function updateFromMarkdown(
       });
     }
     if (hasMeta(mdMeta)) requests.push(...buildMetaRequests(mdMeta, 1).requests);
-    if (requests.length > 0) {
-      const revision = await revisionOf(client, docId);
-      await client.batchUpdate(docId, requests, revision);
-      requestsSent += requests.length;
-    }
+    queue.push(...requests);
   }
-  // Changed tables last but one, each against a fresh read: they were
-  // kept out of the regions and are patched in place (§84). After the
-  // regions and meta, the doc's tables line up with the markdown's.
-  const mdTableOrdinal = (newIndex: number) =>
-    mdBlocks.slice(0, newIndex).filter((b) => b.kind === 'table').length;
-  const tablePatches = ops.filter(
-    (op): op is Extract<typeof op, { op: 'modify' }> =>
-      op.op === 'modify' && op.oldBlock.kind === 'table' && op.newBlock.kind === 'table',
-  );
-  for (const op of tablePatches) {
-    requestsSent += await patchTable(
-      client,
-      docId,
-      mdTableOrdinal(op.newIndex),
-      (op.newBlock as { rows: InlineSpan[][][] }).rows,
-    );
-  }
-
+  await sendQueue();
   // Widths last, against a fresh read: tables the regions didn't rebuild
   // still carry whatever layout they had (§81).
   const settled = await client.getDocument(docId);
