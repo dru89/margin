@@ -46,18 +46,18 @@ describe('shareDocument (issue #53)', () => {
 describe('pageless on create (issue #54)', () => {
   const doc = { documentId: 'fake-doc', revisionId: 'r1', body: { content: [] } };
 
-  it('create emits updateDocumentStyle PAGELESS before content', async () => {
+  it('create emits updateDocumentStyle PAGELESS before content, in the same write (§89)', async () => {
     const client = new FakeDocsClient(doc);
     await createFromMarkdown(client, 'T', 'hello\n');
+    expect(client.batches).toHaveLength(1);
     const first = client.batches[0]!;
-    expect(first).toEqual([
-      {
-        updateDocumentStyle: {
-          documentStyle: { documentFormat: { documentMode: 'PAGELESS' } },
-          fields: 'documentFormat',
-        },
+    expect(first[0]).toEqual({
+      updateDocumentStyle: {
+        documentStyle: { documentFormat: { documentMode: 'PAGELESS' } },
+        fields: 'documentFormat',
       },
-    ]);
+    });
+    expect(first.slice(1).some((r) => 'insertText' in r)).toBe(true);
   });
 
   it('pageless: false suppresses it', async () => {

@@ -196,3 +196,28 @@ export function planTablePatch(oldCells: string[][], newCells: string[][]): Tabl
     ),
   };
 }
+
+/**
+ * Where each cell's content starts in a table that begins at
+ * `tableStart`, given each cell's content length in index units (its
+ * text plus the cell's final newline), and where the table ends.
+ *
+ * The layout, measured against the API (DECISIONS §89): the first row
+ * starts one unit past the table, every row and every cell opens with
+ * one marker unit, a cell's content follows its marker, and the table
+ * ends one unit past its last cell. A freshly inserted row or column
+ * holds empty cells (length 1). This is what lets a table patch plan
+ * its text and style phases without reading the doc back in between.
+ */
+export function cellLayout(tableStart: number, lengths: number[][]): { starts: number[][]; end: number } {
+  let at = tableStart + 1;
+  const starts = lengths.map((row) => {
+    at += 1;
+    return row.map((len) => {
+      const start = at + 1;
+      at = start + len;
+      return start;
+    });
+  });
+  return { starts, end: at + 1 };
+}
