@@ -2299,3 +2299,71 @@ Not changed: a bullet nested under a numbered item reads back numbered,
 because a Docs list has one numbering preset for all its levels. Mixed
 bullet and number nesting needs custom list properties, which would be
 its own change.
+
+## 88. The live tier paces its writes, and three matrix suites share a doc
+
+The gdocs-sync live tier grew to 51 tests, nearly all creating their
+own doc. The measured run took 7 minutes, more when backoffs stacked.
+Measured before changing anything (one
+run, per-call timing at `withQuotaRetry`):
+
+| | wall | API calls | writes | docs | 429s (backoff) |
+| --- | --- | --- | --- | --- | --- |
+| before | 421s | 1030 | 368† | 46 | 6 (210s) |
+| matrix suites on shared docs | 510s | 743 | 282 | 20 | 8 (360s) |
+| pacing only | 406s | 1025 | 368 | 46 | 1 (30s)* |
+| both | 315s | 735 | 282 | 20 | 0 |
+
+\* Carried over from the run before it, started 10s earlier.
+
+† Counted in the pacing-only run, which runs the same suites.
+
+Quota backoff was half the wall time and plain latency (~200ms a call)
+the other half. Every 429 was a write, arriving when about 60 writes
+and creates had gone out in the trailing minute. Each one cost 90s,
+because the first retry at 30s still found the minute full. So the
+tier is bound by the Docs quota of 60 writes per minute per user, and
+its floor is writes ÷ rate.
+
+**Pacing.** The harness client paces `batchUpdate` and `createDocument`
+to 54 a minute, with timestamps in a temp file so each isolated test
+file and back-to-back runs share one allowance. With no 429s, the wall
+time is the floor. Shared docs alone made things worse: one push of 14
+edits sends its writes densely and hits the quota sooner.
+
+**Shared docs, scoped.** The harness rule stays "never share docs
+between tests". The exception is a suite whose cases have the same
+create → edit → push → re-push shape on independent sections:
+`tablepatch.live` (14 cases), `prose.live` (9 of 10) and the six "edits
+directly above a table" in `blanks.live`. Each case is one section of a
+shared doc, and every case's edit goes in one push, followed by one
+re-push asserting zero requests. Each case keeps its own named test,
+asserting on its own section. If the shared setup throws, one test
+fails and names every case it couldn't evaluate, and the cases show
+as skipped (`sharedDoc` in the harness). That cut 86 writes (23%) and
+26 docs.
+
+What keeps the cases independent and their assertions exact:
+
+- Each section's table has its own first header, so width pooling
+  (§44) never couples two cases. In `blanks.live` every text carries
+  its section number, so the differ never matches across sections.
+- Cases whose position mattered keep it. The table case that edits the
+  paragraph above, the prose heading edit and the list edit above a
+  table (the only one of the six that still rebuilds) go first, at the
+  doc start. The prose case that inserts a paragraph goes last, at the
+  doc end.
+- Per-case counts become totals that pin each case. A table is patched
+  at most once, so 14 patches means each table was patched once. In
+  prose, an inserted paragraph is always a region, so a total of 1
+  across eight splices and that case pins every count. "Quote gains a
+  paragraph" has no such floor, so a shared total couldn't attribute
+  its rebuild. It keeps its own doc.
+
+Everything about whole-doc state stays isolated: create vs update,
+legacy blank-line repair, meta and title chips, tabs, comment threads,
+RT-1 and fixture reads.
+
+The writes left are mostly the push's own granularity. A table patch
+sends about five `batchUpdate` calls, and every prose splice sends one.
+Coalescing those would shorten real pushes too, and the tier with them.
