@@ -13,18 +13,18 @@ import { PAGELESS_TABLE_WIDTH_PT, planDocumentWidths } from '../../src/widths.ts
 import { mdToCanonical } from '../../src/sync.ts';
 import type { GDocDocument, GDocStructuralElement } from '../../src/gdoc.ts';
 import type { InlineSpan } from '../../src/blocks.ts';
-import { client, token, trackDoc } from './harness.ts';
+import { client, sharedDoc, token, trackDoc } from './harness.ts';
 
 const textOf = (el: GDocStructuralElement | undefined): string =>
   el?.paragraph?.elements?.map((e) => e.textRun?.content ?? '').join('') ?? '';
 
 /** What sits directly before each table: its text, or 'TABLE'. */
-function beforeTables(doc: GDocDocument): string[] {
-  const content = doc.body?.content ?? [];
+function tablesPrecededBy(content: GDocStructuralElement[]): string[] {
   return content.flatMap((el, i) =>
     el.table ? [content[i - 1]?.table ? 'TABLE' : textOf(content[i - 1])] : [],
   );
 }
+const beforeTables = (doc: GDocDocument): string[] => tablesPrecededBy(doc.body?.content ?? []);
 
 /** Empty paragraphs anywhere except the final one (the segment newline). */
 function strayBlanks(doc: GDocDocument): { style?: string; at: number }[] {
@@ -182,27 +182,67 @@ After.
  * rebuilt that block tried to delete the newline before the table and
  * the API refused the whole push. Plain paragraphs failed the same way
  * since §56.
+ *
+ * The cases share one doc, a section each ending in its own "End N."
+ * paragraph, edited in one push (DECISIONS §88). Every text and table
+ * header carries the section number, so no block matches another
+ * section's for the differ or for width pooling (§44).
  */
 describe.skipIf(!token)('edits directly above a table (§82)', () => {
-  const t = table('1');
-  const cases: [string, string, string, string][] = [
-    ['paragraph edited', `Para.\n\n${t}\nEnd.\n`, `Para edited.\n\n${t}\nEnd.\n`, 'Para edited.\n'],
-    ['heading edited', `## Head\n\n${t}\nEnd.\n`, `## Head edited\n\n${t}\nEnd.\n`, 'Head edited\n'],
-    ['list item edited', `- one\n- two\n\n${t}\nEnd.\n`, `- one\n- two edited\n\n${t}\nEnd.\n`, 'two edited\n'],
-    ['block above deleted', `Intro.\n\nGone.\n\n${t}\nEnd.\n`, `Intro.\n\n${t}\nEnd.\n`, 'Intro.\n'],
-    ['paragraph inserted above', `Intro.\n\n${t}\nEnd.\n`, `Intro.\n\nNew line.\n\n${t}\nEnd.\n`, 'New line.\n'],
-    ['paragraph inserted between tables', `Intro.\n\n${t}\n${table('2')}\nEnd.\n`, `Intro.\n\n${t}\nBetween.\n\n${table('2')}\nEnd.\n`, 'Between.\n'],
+  const t = (i: number, v = '1') => `| Key ${i} | Value |
+| --- | --- |
+| a | ${v} |
+`;
+  // [label, section i → [before, after, the text expected directly above a table]]
+  // The list case is first: of these it is the one whose block above
+  // the table still rebuilds (lists aren't spliced, §85), and first
+  // keeps that block at the start of the doc, as with a doc per case.
+  const cases: [string, (i: number) => [string, string, string]][] = [
+    ['list item edited', (i) => [`- one ${i}\n- two ${i}\n\n${t(i)}`, `- one ${i}\n- two ${i} edited\n\n${t(i)}`, `two ${i} edited\n`]],
+    ['paragraph edited', (i) => [`Para ${i}.\n\n${t(i)}`, `Para ${i} edited.\n\n${t(i)}`, `Para ${i} edited.\n`]],
+    ['heading edited', (i) => [`## Head ${i}\n\n${t(i)}`, `## Head ${i} edited\n\n${t(i)}`, `Head ${i} edited\n`]],
+    ['block above deleted', (i) => [`Intro ${i}.\n\nGone ${i}.\n\n${t(i)}`, `Intro ${i}.\n\n${t(i)}`, `Intro ${i}.\n`]],
+    ['paragraph inserted above', (i) => [`Intro ${i}.\n\n${t(i)}`, `Intro ${i}.\n\nNew line ${i}.\n\n${t(i)}`, `New line ${i}.\n`]],
+    ['paragraph inserted between tables', (i) => [`Intro ${i}.\n\n${t(i)}\n${t(i, '2')}`, `Intro ${i}.\n\n${t(i)}\nBetween ${i}.\n\n${t(i, '2')}`, `Between ${i}.\n`]],
   ];
-  for (const [label, before, after, above] of cases) {
-    it(label, async () => {
-      const { documentId } = await createFromMarkdown(client!, `gdocs-sync above-table ${Date.now()}`, before);
-      trackDoc(documentId);
-      await updateFromMarkdown(client!, documentId, after);
-      const doc = await client!.getDocument(documentId);
-      expect(beforeTables(doc)).toContain(above);
-      expect(strayBlanks(doc)).toEqual([]);
-      expect((await updateFromMarkdown(client!, documentId, after)).requestsSent).toBe(0);
-    });
-  }
-});
+  const parts = cases.map(([, make], k) => make(k + 1));
+  const end = (k: number) => `End ${k + 1}.\n`;
+  const doc = (which: 0 | 1) => parts.map((p, k) => `${p[which]}\n${end(k)}`).join('\n');
 
+  const shared = sharedDoc(cases.map(([label]) => label), async () => {
+    const { documentId } = await createFromMarkdown(client!, `gdocs-sync above-table ${Date.now()}`, doc(0));
+    trackDoc(documentId);
+    await updateFromMarkdown(client!, documentId, doc(1));
+    const read = await client!.getDocument(documentId);
+    const repush = await updateFromMarkdown(client!, documentId, doc(1));
+    // Cut the body back into cases: case k runs to its "End k" paragraph.
+    const content = read.body?.content ?? [];
+    const ends = cases.map((_, k) => content.findIndex((el) => textOf(el) === end(k)));
+    const sections = ends.map((e, k) => content.slice(k === 0 ? 0 : ends[k - 1]! + 1, e + 1));
+    const blanks = strayBlanks(read);
+    const within = (s: GDocStructuralElement[]) => (b: { at: number }) =>
+      s.length > 0 && b.at >= (s[0]!.startIndex ?? 0) && b.at < (s[s.length - 1]!.endIndex ?? 0);
+    return {
+      ends,
+      repush,
+      sections: sections.map((s) => ({ above: tablesPrecededBy(s), blanks: blanks.filter(within(s)) })),
+      blanksAfterLastCase: blanks.filter((b) => !sections.some((s) => within(s)(b))),
+    };
+  });
+
+  it(`pushes all ${cases.length} edits in one push`, { timeout: 600_000 }, async () => {
+    const { ends, blanksAfterLastCase } = await shared.setup();
+    expect(ends.every((e, k) => e > (k === 0 ? 0 : ends[k - 1]!))).toBe(true);
+    expect(blanksAfterLastCase).toEqual([]);
+  });
+
+  it('re-push is a noop', async (ctx) => {
+    expect((await shared.result(ctx)).repush.requestsSent).toBe(0);
+  });
+
+  it.for(cases.map(([label], k) => [label, k] as const))('%s', async ([, k], ctx) => {
+    const section = (await shared.result(ctx)).sections[k]!;
+    expect(section.above).toContain(parts[k]![2]);
+    expect(section.blanks).toEqual([]);
+  });
+});

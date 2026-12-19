@@ -1,16 +1,61 @@
 /**
  * Live-tier harness per the doc-tools design: session-scoped auth
  * (skip the suite when unauthenticated), per-test scratch docs with
- * best-effort cleanup, quota-aware client. Never share docs between
- * tests; quota is the shared resource.
+ * best-effort cleanup, quota-aware client that paces its writes.
+ * Never share docs between tests; quota is the shared resource. One
+ * scoped exception: `sharedDoc`, for matrix suites (DECISIONS §88).
  */
+import { readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterAll } from 'vitest';
 import { getAccessToken } from '../../src/auth.ts';
-import { HttpDocsClient } from '../../src/gdoc.ts';
+import { HttpDocsClient, type GDocRequest } from '../../src/gdoc.ts';
 import { withQuotaRetry } from '../../src/util.ts';
 
+/**
+ * Writes (batchUpdate and create) are paced under the Docs quota of 60
+ * per minute per user, which binds this tier (DECISIONS §88). Hitting
+ * it costs 90s, since `withQuotaRetry`'s first retry at 30s still finds
+ * the trailing minute full, so staying just under is far cheaper.
+ * Timestamps live in a file because vitest isolates each test file
+ * and a fresh file would otherwise start with a full allowance.
+ */
+const WRITES_PER_MINUTE = 54;
+const WRITE_LOG = join(tmpdir(), 'gdocs-sync-live-writes.json');
+
+async function paceWrite(): Promise<void> {
+  for (;;) {
+    const now = Date.now();
+    let recent: number[] = [];
+    try {
+      recent = JSON.parse(readFileSync(WRITE_LOG, 'utf8')) as number[];
+    } catch {
+      // first write of the run, or an unreadable log: start empty
+    }
+    recent = recent.filter((t) => t > now - 60_000);
+    if (recent.length < WRITES_PER_MINUTE) {
+      writeFileSync(WRITE_LOG, JSON.stringify([...recent, now]));
+      return;
+    }
+    await new Promise((r) => setTimeout(r, recent[0]! + 60_000 - now + 50));
+  }
+}
+
+class PacedDocsClient extends HttpDocsClient {
+  override async createDocument(title: string): Promise<{ documentId: string }> {
+    await paceWrite();
+    return super.createDocument(title);
+  }
+
+  override async batchUpdate(docId: string, requests: GDocRequest[], requiredRevisionId?: string): Promise<void> {
+    await paceWrite();
+    return super.batchUpdate(docId, requests, requiredRevisionId);
+  }
+}
+
 export const token = await getAccessToken();
-export const client = token ? new HttpDocsClient(async () => token) : null;
+export const client = token ? new PacedDocsClient(async () => token) : null;
 
 const scratchDocs: string[] = [];
 
@@ -36,6 +81,44 @@ export async function drive<T>(path: string, init?: RequestInit): Promise<T> {
     }
     return res.status === 204 ? (undefined as T) : ((await res.json()) as T);
   });
+}
+
+/**
+ * One scratch doc for a matrix of independent cases (DECISIONS §88).
+ * Only for suites whose cases are the same create → edit → push →
+ * re-push shape on separate sections of a doc; anything about
+ * whole-doc state keeps its own doc.
+ *
+ * `run` does the create and the one shared push, once, however many
+ * tests ask. `setup()` belongs in a test of its own ahead of the
+ * cases: when the run throws, that test is the one failure, and it
+ * names every case it left unevaluated. `result(ctx)` skips the
+ * calling case instead of repeating the same error N times. Either
+ * one starts the run, so a `-t` filter that selects one case works.
+ */
+export function sharedDoc<T>(labels: readonly string[], run: () => Promise<T>) {
+  let pending: Promise<T> | undefined;
+  const get = () => (pending ??= run());
+  return {
+    async setup(): Promise<T> {
+      try {
+        return await get();
+      } catch (err) {
+        throw new Error(
+          `shared doc setup failed, so these cases were not evaluated: ${labels.join('; ')}`,
+          { cause: err },
+        );
+      }
+    },
+    async result(ctx: { skip: () => void }): Promise<T> {
+      try {
+        return await get();
+      } catch {
+        ctx.skip();
+        throw new Error('unreachable: skip() throws');
+      }
+    },
+  };
 }
 
 /**
