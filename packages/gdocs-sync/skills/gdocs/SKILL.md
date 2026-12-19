@@ -5,7 +5,7 @@ description: Sync markdown with Google Docs using the gdocs CLI — push creates
 
 # gdocs — markdown ↔ Google Docs sync
 
-Use the `gdocs` CLI to push markdown to Google Docs and pull docs back down as markdown. Unlike upload tools that pave the document, `gdocs push` computes a diff and edits the doc in place — collaborators' comments and suggestions survive updates.
+Use the `gdocs` CLI to push markdown to Google Docs and pull docs back down as markdown. Unlike upload tools that pave the document, `gdocs push` computes a diff and edits the doc in place, so collaborators' comments survive updates (see "What a push keeps and changes" for the exceptions).
 
 For Google **Slides**, **Sheets**, or native docx/pptx/xlsx uploads, use `gpush`/`gfetch` instead; for SharePoint or Confluence, use `docfetch`.
 
@@ -75,13 +75,39 @@ This is a guardrail, not a failure: pushing would either write against wrong ind
 2. Offer `gdocs fetch` to review the doc's current state and `gdocs comments --unresolved-only` for the open discussion.
 3. Re-run the push once the user confirms the suggestions are resolved.
 
+## What a push keeps and changes
+
+Edits to paragraphs, headings, quotes and table cells are made in place: only the changed words are rewritten, so a comment on text that didn't change stays anchored, and text added inside a commented span extends the comment. Rows and columns added or removed elsewhere in a table leave other cells' comments alone.
+
+A comment is still lost when:
+
+- the whole of its text is deleted, or it sat on a single character that was replaced;
+- it was inside a list or code block that changed (those are still rebuilt);
+- its paragraph contains a smart chip or an inline image and was edited;
+- its table row or column was removed.
+
+Every push also tidies tables, even ones whose text didn't change: blank lines above tables are removed, and column widths are reset to the planned widths, so a column someone resized by hand in Docs goes back. Warn the user before pushing to a doc whose tables were hand-tuned.
+
 ## Markdown conventions
 
 - A leading `# H1` becomes the document **Title** (same as frontmatter `title:`; the heading wins when both exist). Frontmatter `subtitle:`, `author:`, and `date:` render as a subtitle and byline; fetch writes them back as frontmatter.
 - Use `##` for Heading 1, `###` for Heading 2, and so on.
+- `==text==` becomes highlighted text (light yellow, #FFE599) and fetches back as `==text==`. It can wrap bold, italics and links; `a == b` stays plain text.
+- A hard line break in prose or a list item is two trailing spaces (or a trailing backslash); it becomes a line break within the paragraph (Shift+Enter).
+- Inside a table cell, `<br>` is a line break and `<br><br>` a paragraph break. A run of 2n `<br>` is n paragraph breaks, 2n+1 adds a line break. Fetch writes cell breaks back the same way.
+
+## Working on a doc over time
+
+Once a doc is shared, the Google Doc is the source of truth. The local markdown is a working copy, not something to keep in sync: the user and reviewers edit the live doc, so a local file left alone goes stale, and pushing it reverts their changes.
+
+- **Fetch before every editing round.** Start each round with `gdocs fetch <doc> file.md` over the local file, edit, then push. Never push a file that wasn't fetched in the same round. If the round ran long, or someone may have edited the doc meanwhile, fetch again before pushing.
+- **Show the diff before pushing.** Compare against the fresh fetch so the user can see whether the push would undo anything.
+- **Share as commenter while drafting** (the `--share` default). Reviewers' changes then arrive as suggestions, and pending suggestions block a push until they're resolved. Direct edits by anyone with editor access are the gap that fetch-first covers.
+- **Late stage: stop pushing.** Once others edit the text directly, or the doc is down to line edits and comment resolution, don't push again. Fetch with comments, draft replies and replacement paragraphs, and hand them to the user to apply in the Docs UI (the Docs API can't create suggestions, so there's no way to propose an edit in place). If the doc belongs to a project, note in the project's instructions that pushing has stopped.
+- **Snapshots are deliberate.** When a particular version matters (an approved version, a doc that may lose access), fetch it to a dated file with the source URL at the top. Otherwise the local file is just the last fetch.
 
 ## Guidelines
 
-- Prefer `gdocs` for anything markdown ↔ Google Docs — it is a true sync, not an upload. Re-pushing unchanged markdown plans zero writes, so pushing repeatedly is safe.
+- Prefer `gdocs` for anything markdown ↔ Google Docs — it is a true sync, not an upload. Re-pushing unchanged markdown plans zero writes, so pushing repeatedly is safe. (The first push to a doc made by an older version may send a few style-only requests to tidy its tables; the next one sends none.)
 - If fetch fails for a doc that opens fine in the browser, the token's scope is probably `drive.file` (which only sees docs this tool created or opened) — re-auth with `gdocs auth --scope drive`.
 - If auth fails or the token is stale, run `gdocs auth`.
